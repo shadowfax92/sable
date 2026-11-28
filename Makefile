@@ -6,7 +6,10 @@ CONFIG ?= release
 INSTALL_DIR ?= /Applications
 MIN_MACOS := 13.0
 SHORT_VERSION := 0.1.0
-BIN_PATH := .build/$(CONFIG)/$(APP_NAME)
+# The Xcode backend generates a Bundle.module accessor that searches Contents/Resources
+# when the executable moves from SwiftPM's products directory into a signed app.
+APP_BUILD := swift build --build-system xcode --arch $(shell uname -m) -c "$(CONFIG)"
+SHORTCUT_RESOURCES := KeyboardShortcuts_KeyboardShortcuts.bundle
 INSTALL_APP := $(INSTALL_DIR)/$(APP_BUNDLE)
 INSTALL_STAGING_DIR := .build/install-staging
 INSTALL_STAGING_APP := $(INSTALL_STAGING_DIR)/$(APP_BUNDLE)
@@ -24,16 +27,18 @@ build: app
 
 app:
 	@set -euo pipefail; \
-	echo "-> swift build -c $(CONFIG) --product $(APP_NAME)"; \
-	swift build -c "$(CONFIG)" --product "$(APP_NAME)"; \
-	if [[ ! -x "$(BIN_PATH)" ]]; then \
-		echo "Expected binary not found at $(BIN_PATH)" >&2; \
+	echo "-> $(APP_BUILD) --product $(APP_NAME)"; \
+	$(APP_BUILD) --product "$(APP_NAME)"; \
+	products="$$($(APP_BUILD) --show-bin-path)"; \
+	if [[ ! -x "$$products/$(APP_NAME)" || ! -d "$$products/$(SHORTCUT_RESOURCES)" ]]; then \
+		echo "Expected $(APP_NAME) and $(SHORTCUT_RESOURCES) in $$products" >&2; \
 		exit 1; \
 	fi; \
 	echo "-> assembling $(APP_BUNDLE)"; \
 	rm -rf "$(APP_BUNDLE)"; \
 	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"; \
-	cp "$(BIN_PATH)" "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"; \
+	cp "$$products/$(APP_NAME)" "$(APP_BUNDLE)/Contents/MacOS/$(APP_NAME)"; \
+	ditto "$$products/$(SHORTCUT_RESOURCES)" "$(APP_BUNDLE)/Contents/Resources/$(SHORTCUT_RESOURCES)"; \
 	if [[ -f "Resources/AppIcon.icns" ]]; then \
 		cp "Resources/AppIcon.icns" "$(APP_BUNDLE)/Contents/Resources/AppIcon.icns"; \
 	fi; \

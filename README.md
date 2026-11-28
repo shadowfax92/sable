@@ -15,8 +15,9 @@ instructions, model settings and shortcuts are preserved.
 
 ## Build
 
-Requires macOS 13+ and a Swift toolchain. CLI agents are needed only when you
-select the advanced CLI provider.
+Sable runs on macOS 13+. Building the app bundle requires full Xcode selected
+as the active developer directory. The headless tests use the Swift toolchain.
+CLI agents are needed only when you select the advanced CLI provider.
 
 ```sh
 git clone https://github.com/shadowfax92/sable.git
