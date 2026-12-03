@@ -75,7 +75,7 @@ final class UtilityPresentationTests: XCTestCase {
         XCTAssertEqual(chatGPT.selectingProvider(.chatGPT), chatGPT)
     }
 
-    func testModelMenuKeepsServerOrderAndAnUnavailableStoredSlug() {
+    func testModelMenuKeepsServerOrderAndAStoredSlugTheListOmits() {
         let catalog = ModelCatalogState.loaded([
             GenerationModel(id: "b-model", displayName: "B"),
             GenerationModel(id: "a-model", displayName: "A"),
@@ -86,7 +86,8 @@ final class UtilityPresentationTests: XCTestCase {
         XCTAssertEqual(listed.map(\.title), ["Automatic", "B", "A"])
 
         let missing = ModelMenuEntry.entries(catalog: catalog, selected: "retired-model")
-        XCTAssertEqual(missing.last, ModelMenuEntry(slug: "retired-model", title: "retired-model (unavailable)"))
+        // Sable only knows the list omits it; the provider may still serve it.
+        XCTAssertEqual(missing.last, ModelMenuEntry(slug: "retired-model", title: "retired-model (not listed)"))
         XCTAssertEqual(missing.count, 4)
     }
 
@@ -123,6 +124,38 @@ final class UtilityPresentationTests: XCTestCase {
         XCTAssertEqual(ModeProviderChoice(mode), .inherit)
         XCTAssertEqual(mode.runtimeID, .codex)
         XCTAssertEqual(mode.model, "sonnet")
+    }
+
+    func testSettingsNamesTheModesThatIgnoreTheAppWideModel() {
+        func settings(overriding names: [String]) -> SableSettings {
+            var modes = [SableMode(name: "Inherits", instruction: "")]
+            modes += names.map { SableMode(name: $0, instruction: "", generation: GenerationSelection(provider: .chatGPT, model: "pinned")) }
+            return SableSettings(modes: modes, generation: GenerationSelection(provider: .chatGPT, model: "app-wide"))
+        }
+        XCTAssertNil(settings(overriding: []).modeOverrideNotice)
+        XCTAssertEqual(settings(overriding: ["Fix Grammar"]).modeOverrideNotice,
+                       "Fix Grammar uses its own provider and model, set in Modes.")
+        XCTAssertEqual(settings(overriding: ["A", "B", "C", "D"]).modeOverrideNotice,
+                       "4 modes use their own provider and model, set in Modes.")
+    }
+
+    func testChooseModelOnAModeOpensModesAndRequestsThatMode() {
+        let model = MainWindowModel()
+        model.section = .settings
+        let id = UUID()
+        model.revealModel(ofMode: id)
+        XCTAssertEqual(model.section, .modes)
+        XCTAssertEqual(model.modeModelReveal, id)
+    }
+
+    func testFailureDiagnosticLineKeepsOnlyIdentifiers() {
+        let rejection = RunFailureDiagnostic(kind: "providerFailure", status: 400, code: "subscription_sharing_unsupported_capability",
+                                             parameter: "model", requestID: "req_1", model: "gpt-5.6-terra")
+        XCTAssertEqual(rejection.summaryLine,
+                       "HTTP 400 · subscription_sharing_unsupported_capability · field model · sent gpt-5.6-terra · request req_1")
+        let unlisted = RunFailureDiagnostic(kind: "providerFailure", status: 404, model: "retired", modelListed: false)
+        XCTAssertEqual(unlisted.summaryLine, "HTTP 404 · sent retired · not in the model list")
+        XCTAssertEqual(RunFailureDiagnostic(kind: "interrupted").summaryLine, "interrupted")
     }
 
     // MARK: Model actions

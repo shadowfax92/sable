@@ -153,6 +153,28 @@ final class ExplicitModelRoutingTests: XCTestCase {
         }
     }
 
+    /// History keeps the identifiers of a provider rejection, including the slug
+    /// that was sent, so the cause can be established after the overlay is gone.
+    @MainActor
+    func testFailedRunRecordsTheProvidersAnswerAndTheModelThatWasSent() async throws {
+        var mode = SableMode(name: "Fix Grammar", instruction: "Fix spelling and grammar.")
+        mode.generation = GenerationSelection(provider: .chatGPT, model: pinned)
+        let settings = SableSettings(modes: [mode], generation: GenerationSelection(provider: .chatGPT, model: appWide))
+        let http = RoutedGenerationHTTP(["/v1/responses": .json(
+            #"{"error":{"code":"subscription_sharing_unsupported_capability","param":"model","message":"synthetic secret text"}}"#, status: 400)])
+        let record = try await fixtureRun(mode: mode, settings: settings,
+                                          generation: GenerationService(chatGPT: adapter(http)), testCase: self)
+
+        XCTAssertEqual(record.status, .failed)
+        XCTAssertEqual(record.model, pinned)
+        XCTAssertEqual(record.failure, RunFailureDiagnostic(
+            kind: "providerFailure", status: 400, code: "subscription_sharing_unsupported_capability",
+            parameter: "model", requestID: "req_fixture", model: pinned))
+        XCTAssertEqual(record.errorMessage, "ChatGPT did not accept the model gpt-5.6-terra. Choose another model.")
+        let stored = String(decoding: try JSONEncoder().encode(record), as: UTF8.self)
+        XCTAssertFalse(stored.contains("synthetic secret text"), "A provider's free-form message never reaches history")
+    }
+
     private func adapter(_ http: RoutedGenerationHTTP) -> ChatGPTGenerationAdapter {
         let connection = FixtureChatGPTConnection()
         return ChatGPTGenerationAdapter(

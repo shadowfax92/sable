@@ -44,7 +44,28 @@ final class RunRecordContractTests: XCTestCase {
             XCTAssertNil(record.modeName)
             XCTAssertNil(record.provider)
             XCTAssertNil(record.model)
+            XCTAssertNil(record.failure)
         }
+    }
+
+    func testFailureDiagnosticRoundTripsAndStaysOptional() throws {
+        let diagnostic = RunFailureDiagnostic(kind: "providerFailure", status: 404, code: "model_not_found",
+                                              requestID: "req_fixture", model: "account-model", modelListed: false)
+        let record = RunRecord(
+            id: legacyID, createdAt: Date(timeIntervalSince1970: 10), completedAt: Date(timeIntervalSince1970: 12),
+            status: .failed, instruction: "Fix", selectedText: "input", screenshotPath: nil, outputText: nil,
+            errorMessage: "ChatGPT did not accept the model account-model. Choose another model.",
+            modeName: "My custom mode", provider: .chatGPT, model: "account-model", failure: diagnostic
+        )
+        let data = try encoder().encode(record)
+        XCTAssertEqual(try decoder().decode(RunRecord.self, from: data), record)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual((json["failure"] as? [String: Any])?["requestID"] as? String, "req_fixture")
+
+        // Local failures carry their kind; errors with no generation identity carry nothing.
+        XCTAssertEqual(RunFailureDiagnostic(GenerationError.interrupted), RunFailureDiagnostic(kind: "interrupted"))
+        XCTAssertEqual(RunFailureDiagnostic(ConnectionError.reauthenticationRequired)?.kind, "connection.reauthenticationRequired")
+        XCTAssertNil(RunFailureDiagnostic(SableError.noSelectedText))
     }
 
     func testExistingInitializerKeepsNilMetadataDefaults() throws {

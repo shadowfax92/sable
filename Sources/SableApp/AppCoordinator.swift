@@ -30,7 +30,10 @@ final class AppCoordinator {
     private var usesPill = false
     private var retryInput: String?
     private var lastInput = ""
-    private var runProvider: GenerationProvider?
+    /// Routing of the run in flight or just failed. A failure names its model
+    /// and opens the tab that stores it from this, so it is kept until the next
+    /// interaction begins rather than cleared when the run ends.
+    private var runRoute: RunRoute?
     private var allowsStartupWindow = true
     private var connectionTask: Task<Void, Never>?
     private var keyTask: Task<Void, Never>?
@@ -227,7 +230,7 @@ final class AppCoordinator {
         if case let .mode(mode) = entry { activeMode = mode }
         else { activeMode = nil }
         selectedText = ""
-        runProvider = nil
+        runRoute = nil
         guard ensureAccessibility() else {
             showMainWindow(); mainWindow.model.section = .settings
             return
@@ -269,8 +272,8 @@ final class AppCoordinator {
             else { overlay.showNotice(.copied, interactionID: id) }
             updateStatus(notice ?? "Copied")
         case let .failed(id, error):
-            if runProvider == .chatGPT { refreshConnectionStatus() }
-            guard let failure = OverlayFailure.classify(error, provider: runProvider) else { return }
+            if runRoute?.provider == .chatGPT { refreshConnectionStatus() }
+            guard let failure = OverlayFailure.classify(error, route: runRoute) else { return }
             if usesPill || overlay.currentInteractionID != id { overlay.showNotice(.failure(failure), interactionID: id) }
             else { overlay.showFailure(failure, interactionID: id) }
             updateStatus("Failed")
@@ -292,7 +295,7 @@ final class AppCoordinator {
             return
         }
         lastInput = input
-        runProvider = mainWindow.model.settings.generationSelection(for: mode).provider
+        runRoute = RunRoute(mode: mode, settings: mainWindow.model.settings)
         interaction.run(id: id, mode: mode, settings: mainWindow.model.settings, input: input)
     }
 
@@ -312,6 +315,15 @@ final class AppCoordinator {
             interaction.cancel(restoreFocus: false)
             showMainWindow()
             mainWindow.model.section = .settings
+        case .chooseModel:
+            // A mode that stores its own model ignores the app-wide one, so
+            // Settings would be the wrong tab for it. Read the route before
+            // anything can start a new interaction and reset it.
+            let overridingMode = runRoute?.overridingModeID
+            interaction.cancel(restoreFocus: false)
+            showMainWindow()
+            if let overridingMode { mainWindow.model.revealModel(ofMode: overridingMode) }
+            else { mainWindow.model.section = .settings }
         case .manageUsage:
             interaction.cancel(restoreFocus: false)
             if let url = URL(string: "https://chatgpt.com/settings/usage") { NSWorkspace.shared.open(url) }

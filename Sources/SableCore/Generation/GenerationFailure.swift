@@ -125,6 +125,30 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
     }
 }
 
+extension GenerationError {
+    /// A stable identifier for history diagnostics. These strings are persisted,
+    /// so a case may be added but an existing name must not change.
+    var diagnosticKind: String {
+        switch self {
+        case .notImplemented: return "notImplemented"
+        case .missingCLIContext: return "missingCLIContext"
+        case .missingOpenRouterKey: return "missingOpenRouterKey"
+        case .noModels: return "noModels"
+        case .modelUnavailable: return "modelUnavailable"
+        case .accountChanged: return "accountChanged"
+        case .invalidResponse: return "invalidResponse"
+        case .interrupted: return "interrupted"
+        case .incomplete: return "incomplete"
+        case .refused: return "refused"
+        case .emptyOutput: return "emptyOutput"
+        case .deadlineExceeded: return "deadlineExceeded"
+        case .networkUnavailable: return "networkUnavailable"
+        case .responseTooLarge: return "responseTooLarge"
+        case .providerFailure: return "providerFailure"
+        }
+    }
+}
+
 extension GenerationError: LocalizedError {
     public var errorDescription: String? {
         switch self {

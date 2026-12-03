@@ -111,9 +111,11 @@ struct ModelMenuEntry: Equatable, Identifiable {
     var id: String { slug ?? "" }
 
     /// Menu rows for a catalog and the stored slug, in server order. A stored
-    /// slug the loaded catalog doesn't list stays selectable as "(unavailable)"
-    /// rather than being switched; generation then fails with a clear error. While
-    /// the catalog isn't loaded, its availability is unknown, so no suffix.
+    /// slug the loaded catalog doesn't list stays selected, marked "(not
+    /// listed)", and is never switched. The mark states only what Sable knows:
+    /// the provider's list is advisory and the provider may still serve the
+    /// model, so generation sends it. While the catalog isn't loaded there is
+    /// nothing to compare against, so no suffix.
     static func entries(
         catalog: ModelCatalogState,
         selected: String?,
@@ -127,13 +129,29 @@ struct ModelMenuEntry: Equatable, Identifiable {
         if let selected, !listed.contains(where: { $0.id == selected }) {
             let isLoaded: Bool
             if case .loaded = catalog { isLoaded = true } else { isLoaded = false }
-            entries.append(ModelMenuEntry(slug: selected, title: isLoaded ? "\(selected) (unavailable)" : selected))
+            entries.append(ModelMenuEntry(slug: selected, title: isLoaded ? "\(selected) (not listed)" : selected))
         }
         return entries
     }
 }
 
 // MARK: - Per-mode provider override
+
+extension SableSettings {
+    /// Says which modes ignore the app-wide provider and model, for the Settings
+    /// tab. Nil when every mode inherits. The app-wide model reads as "the model
+    /// Sable uses", and an override lives in another tab, so without this line a
+    /// mode can keep running a different model than the one on screen.
+    var modeOverrideNotice: String? {
+        let names = modes.filter { $0.generation != nil }.map { $0.name.isEmpty ? "Untitled mode" : $0.name }
+        switch names.count {
+        case 0: return nil
+        case 1: return "\(names[0]) uses its own provider and model, set in Modes."
+        case 2, 3: return "\(ListFormatter.localizedString(byJoining: names)) use their own provider and model, set in Modes."
+        default: return "\(names.count) modes use their own provider and model, set in Modes."
+        }
+    }
+}
 
 /// The Modes tab's provider menu. `.inherit` stores `mode.generation = nil`.
 enum ModeProviderChoice: Hashable {

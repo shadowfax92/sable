@@ -100,7 +100,7 @@ final class OverlayFailureTests: XCTestCase {
         XCTAssertFalse(OverlayFailure.classify(failure(.openRouter, status: 429, code: nil))?.showsChatGPTIdentity ?? true)
         XCTAssertEqual(OverlayFailure.classify(GenerationError.missingOpenRouterKey)?.primaryAction, .openSettings)
         XCTAssertEqual(OverlayFailure.classify(GenerationError.emptyOutput)?.primaryAction, .retry)
-        XCTAssertEqual(OverlayFailure.classify(GenerationError.networkUnavailable, provider: .chatGPT)?.showsChatGPTIdentity, true)
+        XCTAssertEqual(OverlayFailure.classify(GenerationError.networkUnavailable, route: RunRoute(provider: .chatGPT))?.showsChatGPTIdentity, true)
         XCTAssertEqual(OverlayFailure.classify(ConnectionError.planPermissionRequired)?.title, "You're signed in with ChatGPT")
         XCTAssertEqual(OverlayFailure.classify(ConnectionError.reauthenticationRequired)?.primaryAction, .openSettings)
         XCTAssertEqual(OverlayFailure.classify(ConnectionError.notConnected)?.title, "Connect your ChatGPT plan")
@@ -120,8 +120,100 @@ final class OverlayFailureTests: XCTestCase {
                 payload: ["error": ["code": "subscription_sharing_unsupported_capability", "param": "instructions"]],
                 requestID: "req_fixture")),
         ]
-        let titles = try causes.map { try XCTUnwrap(OverlayFailure.classify($0, provider: .chatGPT)).title }
+        let titles = try causes.map { try XCTUnwrap(OverlayFailure.classify($0, route: RunRoute(provider: .chatGPT))).title }
         XCTAssertEqual(Set(titles).count, 3, "Each cause needs its own title: \(titles)")
+    }
+
+    // MARK: Model failures
+
+    private let pinnedOnMode = RunRoute(provider: .chatGPT, model: "gpt-5.6-terra", modeName: "Fix Grammar",
+                                        overridingModeID: UUID(uuidString: "00000000-0000-0000-0000-000000000001"))
+    private let appDefault = RunRoute(provider: .chatGPT, model: "gpt-6-luna", modeName: "Email")
+
+    private func chatGPTFailure(status: Int, error: [String: Any], sent model: String, listed: Bool? = nil) -> GenerationError {
+        .providerFailure(GenerationFailure(provider: .chatGPT, status: status, payload: ["error": error], requestID: "req_fixture")
+            .sending(model: model).noting(modelListed: listed))
+    }
+
+    /// The run's route decides both what the failure says and where its button
+    /// leads: a mode's own model is not the one in Settings.
+    func testModelRejectionNamesTheModelAndThePlaceThatStoresIt() throws {
+        let onMode = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 400, error: ["code": "subscription_sharing_unsupported_capability", "param": "model"], sent: "gpt-5.6-terra"),
+            route: pinnedOnMode))
+        XCTAssertEqual(onMode.title, "ChatGPT didn't accept gpt-5.6-terra")
+        XCTAssertEqual(onMode.message, "It's set on the Fix Grammar mode. Choose another model.")
+        XCTAssertEqual(onMode.primaryAction, .chooseModel)
+        XCTAssertEqual(onMode.requestID, "req_fixture")
+        XCTAssertTrue(onMode.showsChatGPTIdentity)
+
+        let inherited = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 404, error: ["code": "model_not_found"], sent: "gpt-6-luna"), route: appDefault))
+        XCTAssertEqual(inherited.title, "ChatGPT didn't accept gpt-6-luna")
+        XCTAssertEqual(inherited.message, "It's the default model in Settings. Choose another model.")
+        XCTAssertEqual(inherited.primaryAction, .chooseModel)
+    }
+
+    func testRejectionOfAnAutomaticallyPickedModelNamesWhatWasSent() throws {
+        let automatic = RunRoute(provider: .chatGPT, model: nil, modeName: "Email")
+        let result = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 404, error: ["code": "model_not_found"], sent: "gpt-6-luna"), route: automatic))
+        XCTAssertEqual(result.title, "ChatGPT didn't accept gpt-6-luna")
+        XCTAssertEqual(result.message, "Sable picked it automatically. No model is set in Settings. Choose another model.")
+    }
+
+    /// A 400 or 404 that names no field is not a confirmed model rejection. It
+    /// keeps the provider's own error and request ID. Only when the provider's
+    /// list is known not to show the slug does the model become the suggestion.
+    func testUnattributedRejectionIsNotPresentedAsAModelRejection() throws {
+        let unlisted = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 400, error: ["message": "synthetic"], sent: "gpt-5.6-terra", listed: false), route: pinnedOnMode))
+        XCTAssertEqual(unlisted.title, "ChatGPT rejected this request")
+        XCTAssertEqual(unlisted.message, "ChatGPT rejected this request (HTTP 400). gpt-5.6-terra is not in ChatGPT's current model list, "
+            + "which may be the cause. It's set on the Fix Grammar mode.")
+        XCTAssertEqual(unlisted.primaryAction, .chooseModel)
+        XCTAssertEqual(unlisted.requestID, "req_fixture")
+
+        for listed in [true, nil] as [Bool?] {
+            let plain = try XCTUnwrap(OverlayFailure.classify(
+                chatGPTFailure(status: 400, error: ["message": "synthetic"], sent: "gpt-5.6-terra", listed: listed), route: pinnedOnMode))
+            XCTAssertEqual(plain.title, "ChatGPT couldn't finish")
+            XCTAssertEqual(plain.message, "ChatGPT rejected this request (HTTP 400).")
+            XCTAssertEqual(plain.primaryAction, .retry)
+            XCTAssertEqual(plain.requestID, "req_fixture")
+        }
+    }
+
+    func testRejectedRequestOptionIsNotBlamedOnTheModel() throws {
+        let result = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 400, error: ["code": "subscription_sharing_unsupported_capability", "param": "instructions"], sent: "gpt-5.6-terra"),
+            route: pinnedOnMode))
+        XCTAssertEqual(result.title, "ChatGPT rejected this request")
+        XCTAssertTrue(result.message.contains("\"instructions\""), result.message)
+        XCTAssertEqual(result.primaryAction, .close, "Neither a retry nor a model change can fix a rejected request field")
+    }
+
+    func testOpenRouterCatalogMissNamesTheSlugAndLeadsToIt() throws {
+        let route = RunRoute(provider: .openRouter, model: "vendor/retired", modeName: "Email")
+        let result = try XCTUnwrap(OverlayFailure.classify(GenerationError.modelUnavailable, route: route))
+        XCTAssertEqual(result.title, "OpenRouter doesn't list vendor/retired")
+        XCTAssertEqual(result.message, "It's the default model in Settings. Choose a model OpenRouter lists.")
+        XCTAssertEqual(result.primaryAction, .chooseModel)
+    }
+
+    /// The app-wide choice and one mode's override name different models. The
+    /// route must carry each run's own model and say which tab stores it.
+    func testRouteFollowsTheModeOverrideAndOtherwiseTheAppWideChoice() {
+        var pinned = SableMode(name: "Fix Grammar", instruction: "")
+        pinned.generation = GenerationSelection(provider: .chatGPT, model: "gpt-5.6-terra")
+        let inheriting = SableMode(name: "Email", instruction: "")
+        let settings = SableSettings(modes: [pinned, inheriting],
+                                     generation: GenerationSelection(provider: .chatGPT, model: "gpt-6-luna"))
+
+        XCTAssertEqual(RunRoute(mode: pinned, settings: settings),
+                       RunRoute(provider: .chatGPT, model: "gpt-5.6-terra", modeName: "Fix Grammar", overridingModeID: pinned.id))
+        XCTAssertEqual(RunRoute(mode: inheriting, settings: settings),
+                       RunRoute(provider: .chatGPT, model: "gpt-6-luna", modeName: "Email", overridingModeID: nil))
     }
 }
 

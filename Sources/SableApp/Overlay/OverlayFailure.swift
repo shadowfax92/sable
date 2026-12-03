@@ -1,6 +1,40 @@
 import Foundation
 import SableCore
 
+/// Where a run's provider and model were stored when it started.
+///
+/// A mode either carries its own selection or inherits the app-wide one, and
+/// the two are edited in different tabs. A failure uses this to name the model
+/// the run carried and to lead to the one place that model can be changed.
+/// Without it a failure could only point at Settings, which does nothing for a
+/// mode that pins its own model.
+struct RunRoute: Equatable {
+    let provider: GenerationProvider
+    /// The explicitly stored model. Nil asks the provider for its default.
+    let model: String?
+    let modeName: String
+    /// Set when the mode stores its own selection. Nil means the run inherited
+    /// the app-wide selection, which lives in Settings.
+    let overridingModeID: UUID?
+
+    init(provider: GenerationProvider, model: String? = nil, modeName: String = "", overridingModeID: UUID? = nil) {
+        self.provider = provider
+        self.model = model
+        self.modeName = modeName
+        self.overridingModeID = overridingModeID
+    }
+
+    init(mode: SableMode, settings: SableSettings) {
+        let selection = settings.generationSelection(for: mode)
+        // CLI models live in `mode.model` and fail as process errors, never as
+        // a provider's model rejection, so they are not part of a route.
+        self.init(provider: selection.provider,
+                  model: selection.provider == .legacyCLI ? nil : selection.model,
+                  modeName: mode.name,
+                  overridingModeID: mode.generation == nil ? nil : mode.id)
+    }
+}
+
 /// A user-facing failure with one recovery action. The overlay only renders it
 /// and reports the chosen action; recovery itself (retry, opening Settings or
 /// ChatGPT usage) belongs to the interaction owner via `onFailureAction`.
@@ -12,6 +46,10 @@ struct OverlayFailure: Equatable {
     enum Action: Equatable {
         case retry
         case openSettings
+        /// Opens the place the failed run's model is stored: the mode's own
+        /// override in Modes, or the app-wide default in Settings. The
+        /// interaction owner resolves which from the run's `RunRoute`.
+        case chooseModel
         case manageUsage
         /// Closing goes through `onCancel`, like Escape.
         case close
@@ -20,6 +58,7 @@ struct OverlayFailure: Equatable {
             switch self {
             case .retry: return "Try again"
             case .openSettings: return "Open Settings"
+            case .chooseModel: return "Choose model"
             case .manageUsage: return "Manage usage"
             case .close: return "Close"
             }
@@ -49,13 +88,15 @@ struct OverlayFailure: Equatable {
     }
 
     /// Maps the real typed errors to a presentation. Returns nil for
-    /// cancellation, which should show nothing.
-    static func classify(_ error: Error, provider: GenerationProvider? = nil) -> OverlayFailure? {
+    /// cancellation, which should show nothing. `route` is the failed run's
+    /// routing; without it a model failure can still be described, but not
+    /// attributed to the mode or default that stores the model.
+    static func classify(_ error: Error, route: RunRoute? = nil) -> OverlayFailure? {
         if error is CancellationError { return nil }
         // Distinct helper names: overloading `classify` on the concrete types let the
         // call resolve back to this `Error` overload and recurse forever.
-        if let error = error as? GenerationError { return generation(error, provider: provider) }
-        if let failure = error as? GenerationFailure { return providerFailure(failure) }
+        if let error = error as? GenerationError { return generation(error, route: route) }
+        if let failure = error as? GenerationFailure { return providerFailure(failure, route: route) }
         if let error = error as? ConnectionError { return connection(error) }
         if let error = error as? SableError {
             if error == .noSelectedText {
@@ -70,15 +111,25 @@ struct OverlayFailure: Equatable {
         return OverlayFailure(title: "Rewrite failed", message: describe(error), primaryAction: .retry)
     }
 
-    private static func generation(_ error: GenerationError, provider: GenerationProvider?) -> OverlayFailure {
+    private static func generation(_ error: GenerationError, route: RunRoute?) -> OverlayFailure {
         let message = describe(error)
+        let provider = route?.provider
         switch error {
         case let .providerFailure(failure):
-            return providerFailure(failure)
+            return providerFailure(failure, route: route)
         case .missingOpenRouterKey:
             return OverlayFailure(title: "Add your OpenRouter key", message: message, primaryAction: .openSettings)
-        case .modelUnavailable, .noModels:
-            return OverlayFailure(title: "Model not available", message: message, primaryAction: .openSettings)
+        case .modelUnavailable:
+            // Thrown only by OpenRouter's local catalog check.
+            return OverlayFailure(title: "OpenRouter doesn't list \(route?.model ?? "this model")",
+                                  message: joined(modelLocation(route, sent: route?.model), "Choose a model OpenRouter lists."),
+                                  primaryAction: .chooseModel)
+        case .noModels:
+            // There is nothing to pick from, so the account and its model
+            // access in Settings are the recovery, not a model menu.
+            return OverlayFailure(title: "No \(provider?.settingsTitle ?? "provider") models are listed",
+                                  message: message, primaryAction: .openSettings,
+                                  showsChatGPTIdentity: provider == .chatGPT)
         case .emptyOutput:
             return OverlayFailure(
                 title: "No text came back",
@@ -97,10 +148,30 @@ struct OverlayFailure: Equatable {
         }
     }
 
-    private static func providerFailure(_ failure: GenerationFailure) -> OverlayFailure {
+    private static func providerFailure(_ failure: GenerationFailure, route: RunRoute?) -> OverlayFailure {
         let message = describe(failure)
         let requestID = failure.requestID
-        let status = Int(failure.code ?? "") ?? failure.status
+        let status = failure.effectiveStatus
+        let name = failure.provider.settingsTitle
+        let isChatGPT = failure.provider == .chatGPT
+
+        // The provider named the model. This is the only failure that claims
+        // the model was refused, so it alone leads straight to the model.
+        if failure.rejectsModel {
+            let sent = failure.model ?? route?.model
+            return OverlayFailure(title: "\(name) didn't accept \(sent ?? "this model")",
+                                  message: joined(modelLocation(route, sent: sent), "Choose another model."),
+                                  primaryAction: .chooseModel, showsChatGPTIdentity: isChatGPT, requestID: requestID)
+        }
+        // An unattributed 400 or 404 for a slug the provider's list does not
+        // show. The model is a likely cause, not a confirmed one: keep the
+        // provider's own error and request ID, add the hint, and offer the
+        // model as the recovery because repeating a refused request cannot work.
+        if failure.modelListed == false {
+            return OverlayFailure(title: "\(name) rejected this request",
+                                  message: joined(message, modelLocation(route, sent: failure.model)),
+                                  primaryAction: .chooseModel, showsChatGPTIdentity: isChatGPT, requestID: requestID)
+        }
 
         if failure.provider == .openRouter {
             switch status {
@@ -137,8 +208,9 @@ struct OverlayFailure: Equatable {
         case "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
             return chatGPT("ChatGPT plan permission wasn't accepted", message, .openSettings)
         case "subscription_sharing_unsupported_capability":
-            return OverlayFailure(title: "Model not available", message: message,
-                                  primaryAction: .openSettings, requestID: requestID)
+            // A field of the request Sable builds, not the model (that case
+            // returned above). Neither a retry nor a setting can fix it.
+            return chatGPT("ChatGPT rejected this request", message, .close)
         default:
             break
         }
@@ -193,6 +265,26 @@ struct OverlayFailure: Equatable {
             primaryAction: .retry,
             showsChatGPTIdentity: true
         )
+    }
+
+    /// One sentence saying where the run's model is stored, or how it was
+    /// picked. Empty without a route. `sent` is the slug the request carried,
+    /// which differs from the stored one only for an automatic selection.
+    private static func modelLocation(_ route: RunRoute?, sent: String?) -> String {
+        guard let route else { return "" }
+        let onMode = route.overridingModeID != nil
+        let mode = route.modeName.isEmpty ? "this mode" : "the \(route.modeName) mode"
+        if route.model == nil {
+            guard sent != nil else { return "" }
+            return onMode
+                ? "Sable picked it automatically for \(mode)."
+                : "Sable picked it automatically. No model is set in Settings."
+        }
+        return onMode ? "It's set on \(mode)." : "It's the default model in Settings."
+    }
+
+    private static func joined(_ sentences: String...) -> String {
+        sentences.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     private static func describe(_ error: Error) -> String {

@@ -114,6 +114,12 @@ final class MainWindowModel: ObservableObject {
     /// it's true, and its "Got it" button clears it. The coordinator owns the
     /// persisted once-ever flag; the view keeps no record of its own.
     @Published var showsChatGPTWelcome = false
+    /// A one-shot request to show one mode's own provider and model, raised by
+    /// a failure's "Choose model" when that mode overrides the app-wide choice.
+    /// `ModesPane` selects the mode and clears the request. The mode's editor
+    /// then shows the override because it opens "Provider & model" expanded for
+    /// any mode that has one.
+    @Published var modeModelReveal: UUID?
 
     /// Model options to show for a harness: live Codex list when present, else the
     /// static catalog. Always includes the mode's current model so the picker
@@ -193,6 +199,11 @@ final class MainWindowModel: ObservableObject {
         cancellables.removeAll()
         self.settings = settings
         attachAutoSave()
+    }
+
+    func revealModel(ofMode id: UUID) {
+        section = .modes
+        modeModelReveal = id
     }
 
     func copySelectedOutput() {

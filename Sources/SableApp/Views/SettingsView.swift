@@ -61,6 +61,11 @@ struct SettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
+            if let notice = model.settings.modeOverrideNotice {
+                Text(notice)
+                    .foregroundStyle(.secondary)
+            }
+
             Picker(selection: $model.settings.resultHandling) {
                 ForEach(ResultHandling.allCases, id: \.self) { handling in
                     Text(handling.title).tag(handling)

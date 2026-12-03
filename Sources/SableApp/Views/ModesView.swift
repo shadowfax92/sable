@@ -66,7 +66,10 @@ struct ModesPane: View {
         }
         .onAppear {
             if selectedID == nil { selectedID = model.settings.defaultMode?.id }
+            revealRequestedMode()
         }
+        // The request can arrive while this tab is already showing.
+        .onChange(of: model.modeModelReveal) { _ in revealRequestedMode() }
         .confirmationDialog(
             "Delete “\(pendingDeletion?.name ?? "")”?",
             isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
@@ -89,6 +92,14 @@ struct ModesPane: View {
                 model.settings.modes[index] = updated
             }
         )
+    }
+
+    /// Consumes `MainWindowModel.modeModelReveal`: selects that mode so its
+    /// editor, and with it the override that a failure pointed at, is on screen.
+    private func revealRequestedMode() {
+        guard let id = model.modeModelReveal else { return }
+        model.modeModelReveal = nil
+        if model.settings.mode(withID: id) != nil { selectedID = id }
     }
 
     private func addMode() {
@@ -134,14 +145,22 @@ private struct ModeRow: View {
     }
 }
 
-/// Editor for one mode. Provider and model overrides sit behind a collapsed
-/// disclosure because most modes inherit Settings. The legacy harness/model
-/// pickers appear only when the mode actually resolves to the CLI, and direct
-/// providers read `mode.generation.model`, never the CLI alias in `mode.model`.
+/// Editor for one mode. Provider and model overrides sit behind a disclosure
+/// that starts collapsed for a mode that inherits Settings, which most do, and
+/// expanded for a mode with its own selection. An override changes which model
+/// every run of the mode uses, so it must not be something the user has to go
+/// looking for. The legacy harness/model pickers appear only when the mode
+/// actually resolves to the CLI, and direct providers read
+/// `mode.generation.model`, never the CLI alias in `mode.model`.
 private struct ModeDetail: View {
     @EnvironmentObject private var model: MainWindowModel
     @Binding var mode: SableMode
-    @State private var showsProvider = false
+    @State private var showsProvider: Bool
+
+    init(mode: Binding<SableMode>) {
+        _mode = mode
+        _showsProvider = State(initialValue: mode.wrappedValue.generation != nil)
+    }
 
     var body: some View {
         Form {
