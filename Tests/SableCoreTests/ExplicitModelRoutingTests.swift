@@ -109,6 +109,54 @@ final class ExplicitModelRoutingTests: XCTestCase {
         }
     }
 
+    /// A code that already states a cause other than the model is ChatGPT's own
+    /// explanation. The model list is not asked, even for a pinned model it
+    /// omits, so it cannot replace that explanation with a guess.
+    func testAKnownChatGPTCodeIsNeverExplainedByTheModelList() async throws {
+        let codes = [
+            "subscription_sharing_route_not_supported", "subscription_sharing_invalid_user",
+            "subscription_sharing_user_not_eligible", "subscription_sharing_user_unavailable",
+            "subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable",
+            "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context",
+        ]
+        for code in codes {
+            for status in [400, 404] {
+                let http = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin),
+                                                 "/v1/responses": .json(#"{"error":{"code":"\#(code)","message":"synthetic"}}"#, status: status)])
+                let failure = try await providerFailure(from: http)
+                XCTAssertEqual(failure.code, code)
+                XCTAssertEqual(failure.status, status)
+                XCTAssertFalse(failure.isInconclusiveRejection, code)
+                XCTAssertFalse(failure.rejectsModel, code)
+                XCTAssertNil(failure.modelListed, "\(code): the list was not consulted")
+                XCTAssertEqual(http.paths, ["/v1/responses"], "\(code): one request, and no GET /v1/models")
+            }
+        }
+    }
+
+    /// `unsupported_capability` without a field leaves the cause open, so the
+    /// list is asked, and what it shows must not contradict the advice given.
+    func testAnUnsupportedCapabilityThatNamesNoFieldStaysInconclusive() async throws {
+        let rejection = RoutedGenerationHTTP.Plan.json(
+            #"{"error":{"code":"subscription_sharing_unsupported_capability","message":"synthetic"}}"#, status: 400)
+        let unlisted = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin), "/v1/responses": rejection])
+        let failure = try await providerFailure(from: unlisted)
+        XCTAssertTrue(failure.isInconclusiveRejection)
+        XCTAssertFalse(failure.rejectsModel)
+        XCTAssertEqual(failure.modelListed, false)
+        XCTAssertEqual(unlisted.paths, ["/v1/responses", "/v1/models"])
+        XCTAssertEqual(failure.errorDescription,
+                       "ChatGPT rejected an unsupported request option. gpt-5.6-terra is not in ChatGPT's current model list, which may be the cause.")
+
+        let listed = RoutedGenerationHTTP([
+            "/v1/models": .json(#"{"models":[{"visibility":"list","slug":"gpt-5.6-terra","display_name":"GPT-5.6 Terra"}]}"#),
+            "/v1/responses": rejection,
+        ])
+        let shown = try await providerFailure(from: listed)
+        XCTAssertEqual(shown.modelListed, true)
+        XCTAssertEqual(shown.errorDescription, "ChatGPT rejected an unsupported request option. Check for a Sable update.")
+    }
+
     func testAutomaticSelectionResolvesFromTheListAndAFailureRecordsWhatWasSent() async throws {
         let http = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin), "/v1/responses": .sse(success)])
         _ = try await adapter(http).rewrite(request(model: nil))

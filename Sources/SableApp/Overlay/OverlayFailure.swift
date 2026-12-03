@@ -175,7 +175,9 @@ struct OverlayFailure: Equatable {
         // show. The model is a likely cause, not a confirmed one: keep the
         // provider's own error and request ID, add the hint, and offer the
         // model as the recovery because repeating a refused request cannot work.
-        if failure.modelListed == false {
+        // A failure whose code already states a cause never takes this branch,
+        // whatever the list says: its own title and action below apply.
+        if failure.isInconclusiveRejection, failure.modelListed == false {
             return OverlayFailure(title: "\(name) rejected this request",
                                   message: joined(message, modelLocation(route, sent: failure.model)),
                                   primaryAction: .chooseModel, showsChatGPTIdentity: isChatGPT, requestID: requestID)
@@ -223,9 +225,10 @@ struct OverlayFailure: Equatable {
             return chatGPT("Reconnect to ChatGPT", reconnectMessage, .openSettings)
         case "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context":
             return chatGPT("ChatGPT plan permission wasn't accepted", message, .openSettings)
-        case "subscription_sharing_unsupported_capability":
-            // A field of the request Sable builds, not the model (that case
-            // returned above). Neither a retry nor a setting can fix it.
+        case "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported":
+            // A field or the endpoint of the request Sable builds, not the
+            // model (those cases returned above). Neither a retry nor a
+            // setting can fix it.
             return chatGPT("ChatGPT rejected this request", message, .close)
         default:
             break

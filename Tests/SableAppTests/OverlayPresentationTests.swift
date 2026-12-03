@@ -184,6 +184,60 @@ final class OverlayFailureTests: XCTestCase {
         }
     }
 
+    /// A ChatGPT code that states its own cause keeps its own title and action,
+    /// even for a pinned model the list omits. `listed: false` is passed to
+    /// show that list visibility cannot override it; the generation layer does
+    /// not even look the list up for these codes.
+    func testKnownChatGPTCodesKeepTheirOwnTitleAndActionWhateverTheListSays() throws {
+        let cases: [(code: String, title: String, action: OverlayFailure.Action)] = [
+            ("subscription_sharing_route_not_supported", "ChatGPT rejected this request", .close),
+            ("subscription_sharing_invalid_user", "Reconnect to ChatGPT", .openSettings),
+            ("subscription_sharing_user_not_eligible", "ChatGPT plan use isn't available", .openSettings),
+            ("subscription_sharing_usage_limit_exceeded", "ChatGPT usage limit reached", .manageUsage),
+            ("subscription_sharing_usage_unavailable", "Couldn't connect to ChatGPT", .retry),
+            ("subscription_sharing_user_unavailable", "Couldn't connect to ChatGPT", .retry),
+            ("chatpass_v2_scope_not_authorized", "ChatGPT plan permission wasn't accepted", .openSettings),
+            ("chatpass_v2_invalid_authorization_context", "ChatGPT plan permission wasn't accepted", .openSettings),
+        ]
+        for item in cases {
+            for listed in [false, nil] as [Bool?] {
+                let result = try XCTUnwrap(OverlayFailure.classify(
+                    chatGPTFailure(status: 400, error: ["code": item.code], sent: "gpt-5.6-terra", listed: listed), route: pinnedOnMode))
+                XCTAssertEqual(result.title, item.title, item.code)
+                XCTAssertEqual(result.primaryAction, item.action, item.code)
+                XCTAssertNotEqual(result.primaryAction, .chooseModel, item.code)
+                XCTAssertFalse(result.message.contains("model list"), result.message)
+                XCTAssertEqual(result.requestID, "req_fixture")
+            }
+        }
+        let route = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 400, error: ["code": "subscription_sharing_route_not_supported"], sent: "gpt-5.6-terra", listed: false),
+            route: pinnedOnMode))
+        XCTAssertEqual(route.message, "ChatGPT rejected this API route. Check the integration's Responses endpoint.")
+    }
+
+    /// `unsupported_capability` that names no field leaves the model a
+    /// candidate. When the list omits the pinned model, the text and the button
+    /// must agree: no advice to update Sable next to "Choose model".
+    func testUnsupportedCapabilityWithoutAFieldSuggestsTheModelOnlyWhenUnlisted() throws {
+        let error = ["code": "subscription_sharing_unsupported_capability"]
+        let unlisted = try XCTUnwrap(OverlayFailure.classify(
+            chatGPTFailure(status: 400, error: error, sent: "gpt-5.6-terra", listed: false), route: pinnedOnMode))
+        XCTAssertEqual(unlisted.title, "ChatGPT rejected this request")
+        XCTAssertEqual(unlisted.message, "ChatGPT rejected an unsupported request option. gpt-5.6-terra is not in ChatGPT's current "
+            + "model list, which may be the cause. It's set on the Fix Grammar mode.")
+        XCTAssertEqual(unlisted.primaryAction, .chooseModel)
+        XCTAssertFalse(unlisted.message.contains("Sable update"))
+
+        for listed in [true, nil] as [Bool?] {
+            let plain = try XCTUnwrap(OverlayFailure.classify(
+                chatGPTFailure(status: 400, error: error, sent: "gpt-5.6-terra", listed: listed), route: pinnedOnMode))
+            XCTAssertEqual(plain.title, "ChatGPT rejected this request")
+            XCTAssertEqual(plain.message, "ChatGPT rejected an unsupported request option. Check for a Sable update.")
+            XCTAssertEqual(plain.primaryAction, .close)
+        }
+    }
+
     func testRejectedRequestOptionIsNotBlamedOnTheModel() throws {
         let result = try XCTUnwrap(OverlayFailure.classify(
             chatGPTFailure(status: 400, error: ["code": "subscription_sharing_unsupported_capability", "param": "instructions"], sent: "gpt-5.6-terra"),

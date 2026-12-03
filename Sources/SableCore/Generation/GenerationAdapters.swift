@@ -52,7 +52,7 @@ public struct ChatGPTGenerationAdapter: TextGenerating {
             // say whether this account may use it. The account's list marks what
             // a picker should display, and that set changes without the model
             // being withdrawn, so it resolves "Automatic" and never vetoes a
-            // stored choice. Gating on it refused a model ChatGPT still served.
+            // stored choice.
             let model: String
             if let selected = request.selection.model, !selected.isEmpty {
                 model = selected
@@ -186,8 +186,8 @@ private let modelVisibilityLookupSeconds: TimeInterval = 5
 ///
 /// ```
 /// attempt ──▶ text
-///    └─ provider failure ─┬─ names the model, or another status ─▶ rethrown as is
-///                         └─ 400/404, no field ─▶ list lookup ─▶ same failure + modelListed
+///    └─ provider failure ─┬─ names the model, states another cause, or another status ─▶ rethrown as is
+///                         └─ 400/404, no field, cause left open ─▶ list lookup ─▶ same failure + modelListed
 /// ```
 ///
 /// The lookup runs after and outside the rewrite deadline on purpose: a slow or

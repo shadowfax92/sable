@@ -50,11 +50,29 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
     /// case that justifies sending the user straight to the model setting.
     public var rejectsModel: Bool { parameter == "model" || code == "model_not_found" }
 
-    /// A 400 or 404 that names no field. The request was refused and the model
-    /// may or may not be why, so the failure stays a plain provider failure and
-    /// catalog visibility is added as optional context (see `directRewrite`).
-    var isInconclusiveRejection: Bool {
-        !rejectsModel && parameter == nil && (status == 400 || status == 404)
+    /// A 400 or 404 whose cause the provider left open: it names no field, and
+    /// its code does not already state a cause. The request was refused and the
+    /// model may or may not be why, so the failure stays a plain provider
+    /// failure and catalog visibility is added as optional context (see
+    /// `directRewrite`). Only such a failure may be explained by the model
+    /// list; for every other one the provider's own answer stands.
+    public var isInconclusiveRejection: Bool {
+        !rejectsModel && parameter == nil && (status == 400 || status == 404) && !namesAnotherCause
+    }
+
+    /// ChatGPT codes that state a cause which is not the model: the account,
+    /// its plan permission, its usage, or the API route. Each has its own
+    /// message and recovery, and a model list has nothing to add to it. A code
+    /// that leaves the cause open stays out of this set, in particular
+    /// `subscription_sharing_unsupported_capability` without a field and
+    /// OpenCode's generic `server_error`, which is how it reports a model it
+    /// does not serve.
+    private var namesAnotherCause: Bool {
+        guard let code else { return false }
+        return code.hasPrefix("chatpass_v2_")
+            || code.hasPrefix("subscription_sharing_usage_")
+            || ["subscription_sharing_route_not_supported", "subscription_sharing_invalid_user",
+                "subscription_sharing_user_not_eligible", "subscription_sharing_user_unavailable"].contains(code)
     }
 
     func sending(model: String) -> GenerationFailure {
@@ -86,6 +104,12 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
             // request Sable builds, so a different model would not help.
             if let parameter {
                 return "ChatGPT rejected the request option \"\(parameter)\". Changing the model will not help; check for a Sable update."
+            }
+            // No field was named, so the model is still a candidate. When the
+            // list does not show it, say that instead of pointing at Sable:
+            // the two would read as contradictory advice.
+            if modelListed == false, let model {
+                return "ChatGPT rejected an unsupported request option. \(model) is not in ChatGPT's current model list, which may be the cause."
             }
             return "ChatGPT rejected an unsupported request option. Check for a Sable update."
         case "subscription_sharing_route_not_supported":
