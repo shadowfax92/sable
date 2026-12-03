@@ -51,12 +51,15 @@ func generationTextStream(client: any GenerationHTTPClient, request: URLRequest,
                 if (200..<300).contains(code) {
                     // ChatGPT plan inference can omit Content-Type on a valid
                     // SSE response. In that case framing and the provider's
-                    // completed terminal object below still gate delivery;
-                    // explicit wrong media types and OpenRouter stay strict.
+                    // completed terminal object below still gate delivery.
+                    // OpenCode gets the same tolerance: the header says nothing
+                    // about whether the answer is complete. An explicit wrong
+                    // media type is always rejected, and OpenRouter, whose
+                    // header has been reliable, stays strict.
                     if let contentType {
                         guard contentType.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "text/event-stream"
                         else { throw GenerationError.invalidResponse }
-                    } else if provider != .chatGPT {
+                    } else if provider == .openRouter {
                         throw GenerationError.invalidResponse
                     }
                 }
@@ -81,7 +84,7 @@ func generationTextStream(client: any GenerationHTTPClient, request: URLRequest,
             let object = (try? JSONSerialization.jsonObject(with: failureBody)) as? [String: Any] ?? [:]
             throw GenerationError.providerFailure(GenerationFailure(provider: provider, status: status, payload: object, requestID: requestID, redacting: credential))
         }
-        throw GenerationError.interrupted
+        return try consumer.textAtEndOfStream()
     } catch {
         let mapped = generationNetworkError(error)
         if case GenerationError.providerFailure(let failure) = mapped {

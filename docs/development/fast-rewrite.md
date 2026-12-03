@@ -31,6 +31,18 @@ Use `https://api.openai.com/v1/responses`, `store: false`, `stream: true` and
 require `response.completed`. Do not reuse Codex tokens or use private ChatGPT
 endpoints. Populate the ChatGPT model picker from the account's `/v1/models`
 catalog (`models`, visible entries, `slug`, `display_name`), preserving order.
+That catalog is a display list. It fills the picker, resolves "Automatic" and
+explains a rejection afterwards; it must never be used to refuse a model the
+user stored. Only the provider's own error rejects a model.
+
+OpenCode Console is a third direct provider, selected explicitly and billed to
+the key's workspace. It posts to
+`https://opencode.ai/inference/openai/v1/chat/completions` with a per-rewrite
+`x-opencode-session` header and reuses the Chat Completions stream parser. Its
+model list is `https://opencode.ai/inference/v1/models`. A new provider needs a
+`GenerationProvider` case, an adapter, a catalog branch and a
+`GenerationWireProtocol`; the stream consumer is chosen by protocol, not by
+provider.
 
 ## Deep modules and seams
 
@@ -45,9 +57,10 @@ state/nonce checks, verified JWT identity, credentials, refresh rotation and
 disconnect. Store app-owned host identity and credentials under
 `~/.config/sable/`; use atomic owner-only files and never log credentials.
 Canceling a new sign-in must leave the active connection intact. A fresh attempt
-may not overwrite verified credentials until it fully succeeds. OpenRouter
-uses an app-owned protected key file and is selected explicitly; never silently
-switch providers or consume paid fallback credit after a ChatGPT error.
+may not overwrite verified credentials until it fully succeeds. OpenRouter and
+OpenCode each use their own app-owned protected key file and are selected
+explicitly; never silently switch providers or consume paid fallback credit
+after another provider's error.
 
 The **review editor module** owns text, cursor, modal keys and local undo behind
 a small interface. Keep the editing state independent of AppKit event delivery

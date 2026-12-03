@@ -72,17 +72,26 @@ enum ModelCatalogState: Equatable {
     case failed(String)
 }
 
+/// Nonsecret state of one key-based provider's protected API key (OpenRouter,
+/// OpenCode). The key itself is never loaded into the UI.
+struct APIKeyState: Equatable {
+    /// Whether the provider's protected key file exists.
+    var isSaved = false
+    /// Nonsecret message from the last failed save or removal.
+    var issue: String?
+}
+
 /// Observable backing store for the SwiftUI window. `settings` is the live,
 /// editable source of truth — edits anywhere in the UI mutate it and are
 /// auto-saved (debounced) through `onSaveSettings`. `AppCoordinator` owns the
 /// action callbacks and pushes records / permission state in.
 ///
-/// Connection, catalog and OpenRouter-key state follow the same push model.
-/// Views call the action helpers at the bottom of this type, which fire the
+/// Connection, catalog and API-key state follow the same push model. Views
+/// call the action helpers at the bottom of this type, which fire the
 /// synchronous `on…` callbacks. The coordinator runs the async work and
 /// publishes nonsecret results back on the main actor. Secrets never live here:
-/// a new OpenRouter key exists only in the entry view's local state until
-/// `submitOpenRouterKey` hands it to `onSaveOpenRouterKey`.
+/// a new API key exists only in the entry view's local state until
+/// `submitAPIKey` hands it to `onSaveAPIKey`.
 @MainActor
 final class MainWindowModel: ObservableObject {
     @Published var section: NavSection = .modes
@@ -104,11 +113,12 @@ final class MainWindowModel: ObservableObject {
     @Published var connectionIssue: ConnectionIssue?
     /// Per-provider model catalogs. Read through `modelCatalog(for:)`.
     @Published var modelCatalogs: [GenerationProvider: ModelCatalogState] = [:]
-    /// Whether a protected OpenRouter key file exists. The key itself is never
-    /// loaded into the UI.
-    @Published var hasOpenRouterKey = false
-    /// Nonsecret message from the last failed key save or removal.
-    @Published var openRouterKeyIssue: String?
+    /// Per-provider API key state. Read through `apiKey(for:)`.
+    @Published var apiKeys: [GenerationProvider: APIKeyState] = [:]
+    /// Set at launch when the settings file could not be read and the app is
+    /// running on defaults. Shown at the top of Settings so that state is never
+    /// mistaken for the user's own configuration.
+    @Published var settingsNotice: String?
     /// Raised by the coordinator after the first sign-in that enables ChatGPT plan
     /// usage. The window shows the "You're using your ChatGPT plan" sheet while
     /// it's true, and its "Got it" button clears it. The coordinator owns the
@@ -148,10 +158,10 @@ final class MainWindowModel: ObservableObject {
     var onDisconnectChatGPT: (() -> Void)?
     /// Reloads one direct provider's catalog after invalidating its cache.
     var onRefreshModels: ((GenerationProvider) -> Void)?
-    /// Hands a newly entered key to protected storage. The view clears its local
-    /// field immediately; success shows up as `hasOpenRouterKey`.
-    var onSaveOpenRouterKey: ((ConnectionSecret) -> Void)?
-    var onRemoveOpenRouterKey: (() -> Void)?
+    /// Hands a newly entered key to that provider's protected storage. The view
+    /// clears its local field immediately; success shows up in `apiKeys`.
+    var onSaveAPIKey: ((GenerationProvider, ConnectionSecret) -> Void)?
+    var onRemoveAPIKey: ((GenerationProvider) -> Void)?
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -174,6 +184,10 @@ final class MainWindowModel: ObservableObject {
 
     func modelCatalog(for provider: GenerationProvider) -> ModelCatalogState {
         modelCatalogs[provider] ?? .idle
+    }
+
+    func apiKey(for provider: GenerationProvider) -> APIKeyState {
+        apiKeys[provider] ?? APIKeyState()
     }
 
     var selectedRecord: RunRecord? {
@@ -244,21 +258,22 @@ final class MainWindowModel: ObservableObject {
         onDisconnectChatGPT?()
     }
 
-    /// Hands a newly typed OpenRouter key to protected storage. Returns false,
-    /// and does nothing, when the trimmed draft is empty. The caller owns the
-    /// draft and must clear it after a true return; the key is never stored here.
+    /// Hands a newly typed API key to `provider`'s protected storage. Returns
+    /// false, and does nothing, when the trimmed draft is empty. The caller owns
+    /// the draft and must clear it after a true return; the key is never stored
+    /// here.
     @discardableResult
-    func submitOpenRouterKey(_ draft: String) -> Bool {
+    func submitAPIKey(_ draft: String, for provider: GenerationProvider) -> Bool {
         let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return false }
-        openRouterKeyIssue = nil
-        onSaveOpenRouterKey?(ConnectionSecret(key))
+        apiKeys[provider, default: APIKeyState()].issue = nil
+        onSaveAPIKey?(provider, ConnectionSecret(key))
         return true
     }
 
-    func removeOpenRouterKey() {
-        openRouterKeyIssue = nil
-        onRemoveOpenRouterKey?()
+    func removeAPIKey(for provider: GenerationProvider) {
+        apiKeys[provider, default: APIKeyState()].issue = nil
+        onRemoveAPIKey?(provider)
     }
 
     /// Asks for a catalog the window hasn't loaded yet. Explicit refreshes call

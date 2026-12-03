@@ -10,9 +10,19 @@ import SwiftUI
 struct SettingsPane: View {
     @EnvironmentObject private var model: MainWindowModel
     @State private var showsAdvanced = false
+    @State private var confirmsOpenCode = false
 
     var body: some View {
         Form {
+            if let notice = model.settingsNotice {
+                Section {
+                    Label(notice, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Theme.Palette.warn)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if !model.accessibilityOK {
                 Section("Permissions") {
                     LabeledContent {
@@ -43,22 +53,36 @@ struct SettingsPane: View {
         Section("Rewriting") {
             Picker("Provider", selection: Binding(
                 get: { model.settings.generation.provider },
-                set: { model.settings.generation = model.settings.generation.selectingProvider($0) }
+                set: { provider in
+                    // The first use of OpenCode is confirmed; see `OpenCodeDisclosure`.
+                    if OpenCodeDisclosure.isNeeded(choosing: provider, in: model.settings) { confirmsOpenCode = true }
+                    else { selectProvider(provider) }
+                }
             )) {
                 ForEach(GenerationProvider.settingsOrder, id: \.self) { provider in
                     Text(provider.settingsTitle).tag(provider)
                 }
             }
+            .openCodeDisclosure(isPresented: $confirmsOpenCode) { selectProvider(.openCode) }
 
             switch model.settings.generation.provider {
             case .chatGPT:
                 ChatGPTModelPicker(selection: $model.settings.generation.model, defaultTitle: "Automatic")
             case .openRouter:
-                OpenRouterKeyRow()
+                APIKeyRow(provider: .openRouter, title: "API key")
                 OpenRouterModelField(selection: $model.settings.generation.model)
+            case .openCode:
+                APIKeyRow(provider: .openCode, title: "API key")
+                OpenCodeModelPicker(selection: $model.settings.generation.model)
             case .legacyCLI:
                 Text("Each mode uses its own CLI and model, set in Modes.")
                     .foregroundStyle(.secondary)
+            }
+
+            // A mode can select a key-based provider the app-wide choice does
+            // not use. Its key still has to be entered somewhere.
+            ForEach(model.settings.keyProvidersUsedOnlyByModes, id: \.self) { provider in
+                APIKeyRow(provider: provider, title: "\(provider.displayName) API key")
             }
 
             if let notice = model.settings.modeOverrideNotice {
@@ -76,6 +100,10 @@ struct SettingsPane: View {
             }
             .pickerStyle(.radioGroup)
         }
+    }
+
+    private func selectProvider(_ provider: GenerationProvider) {
+        model.settings.generation = model.settings.generation.selectingProvider(provider)
     }
 
     /// `y` yanks stay inside the review editor; only ⌘C, ⏎ and ⌘⏎ reach the
@@ -116,7 +144,7 @@ struct SettingsPane: View {
     private var advancedRows: some View {
         Toggle(isOn: $model.settings.attachesScreenshotsForCLI) {
             Text("Screenshots for CLI runs")
-            Text("Attach a screenshot for visual context. ChatGPT and OpenRouter never capture the screen.")
+            Text("Attach a screenshot for visual context. ChatGPT, OpenRouter and OpenCode never capture the screen.")
         }
         if model.settings.attachesScreenshotsForCLI {
             LabeledContent("Screen Recording") {
@@ -370,21 +398,25 @@ private struct InvertedButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - OpenRouter key
+// MARK: - API keys
 
-/// Key entry. A new key lives only in this view's `draft` until it's handed to
-/// `submitOpenRouterKey`, then the draft is cleared, and also cleared when the
-/// row goes away. The saved key is never loaded back: once saved, the row shows
-/// only that a key exists, with Replace and Remove.
-private struct OpenRouterKeyRow: View {
+/// Key entry for one key-based provider. A new key lives only in this view's
+/// `draft` until it's handed to `submitAPIKey`, then the draft is cleared, and
+/// also cleared when the row goes away. The saved key is never loaded back:
+/// once saved, the row shows only that a key exists, with Replace and Remove.
+private struct APIKeyRow: View {
     @EnvironmentObject private var model: MainWindowModel
+    let provider: GenerationProvider
+    let title: String
     @State private var draft = ""
     @State private var isReplacing = false
     @State private var confirmsRemoval = false
 
     var body: some View {
+        let key = model.apiKey(for: provider)
+
         LabeledContent {
-            if model.hasOpenRouterKey && !isReplacing {
+            if key.isSaved && !isReplacing {
                 HStack(spacing: 8) {
                     Label("Key saved", systemImage: "checkmark.circle.fill")
                         .labelStyle(.titleAndIcon)
@@ -394,7 +426,7 @@ private struct OpenRouterKeyRow: View {
                 }
             } else {
                 HStack(spacing: 6) {
-                    SecureField("API key", text: $draft, prompt: Text("sk-or-…"))
+                    SecureField("API key", text: $draft, prompt: Text(provider.keyPlaceholder))
                         .labelsHidden()
                         .frame(width: 200)
                         .onSubmit(save)
@@ -409,8 +441,8 @@ private struct OpenRouterKeyRow: View {
                 }
             }
         } label: {
-            Text("API key")
-            if let issue = model.openRouterKeyIssue {
+            Text(title)
+            if let issue = key.issue {
                 Text(issue).foregroundStyle(Theme.Palette.error)
             } else {
                 Text("Stored in a private file in ~/.config/sable.")
@@ -420,16 +452,32 @@ private struct OpenRouterKeyRow: View {
             draft = ""
             isReplacing = false
         }
-        .confirmationDialog("Remove the OpenRouter key?", isPresented: $confirmsRemoval) {
-            Button("Remove", role: .destructive) { model.removeOpenRouterKey() }
+        .confirmationDialog("Remove the \(provider.displayName) key?", isPresented: $confirmsRemoval) {
+            Button("Remove", role: .destructive) { model.removeAPIKey(for: provider) }
         } message: {
-            Text("OpenRouter rewrites stop working until you add a key again.")
+            Text("\(provider.displayName) rewrites stop working until you add a key again.")
         }
     }
 
     private func save() {
-        guard model.submitOpenRouterKey(draft) else { return }
+        guard model.submitAPIKey(draft, for: provider) else { return }
         draft = ""
         isReplacing = false
+    }
+}
+
+// MARK: - OpenCode disclosure
+
+extension View {
+    /// The one-time confirmation shown by both provider menus (Settings and a
+    /// mode's override) before OpenCode is first selected. `onConfirm` applies
+    /// the choice; cancelling leaves the previous provider in place.
+    func openCodeDisclosure(isPresented: Binding<Bool>, onConfirm: @escaping () -> Void) -> some View {
+        confirmationDialog(OpenCodeDisclosure.title, isPresented: isPresented) {
+            Button(OpenCodeDisclosure.confirm, action: onConfirm)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(OpenCodeDisclosure.message)
+        }
     }
 }

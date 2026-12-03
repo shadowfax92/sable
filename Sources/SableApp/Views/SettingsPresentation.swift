@@ -75,19 +75,52 @@ struct ChatGPTConnectionPresentation: Equatable {
 
 extension GenerationProvider {
     /// Settings menu order. Direct providers first; CLI harnesses are advanced.
-    static let settingsOrder: [GenerationProvider] = [.chatGPT, .openRouter, .legacyCLI]
+    static let settingsOrder: [GenerationProvider] = [.chatGPT, .openRouter, .openCode, .legacyCLI]
 
     var settingsTitle: String {
-        switch self {
-        case .chatGPT: return "ChatGPT"
-        case .openRouter: return "OpenRouter"
-        case .legacyCLI: return "Claude Code or Codex CLI"
-        }
+        self == .legacyCLI ? "Claude Code or Codex CLI" : displayName
     }
 
     /// Compact label for history metadata.
-    var shortTitle: String {
-        self == .legacyCLI ? "CLI" : settingsTitle
+    var shortTitle: String { displayName }
+
+    /// Providers that authenticate with a pasted API key kept in Sable's
+    /// protected store, in menu order.
+    static let keyBased: [GenerationProvider] = [.openRouter, .openCode]
+
+    /// The shape of the provider's keys, as a hint in the empty key field.
+    var keyPlaceholder: String {
+        self == .openCode ? "oc_sk_…" : "sk-or-…"
+    }
+}
+
+extension SableSettings {
+    /// Key-based providers that only a mode's override uses. Settings shows the
+    /// app-wide provider's key beside its model; without these extra rows a
+    /// mode could select a provider whose key has nowhere to be entered.
+    var keyProvidersUsedOnlyByModes: [GenerationProvider] {
+        GenerationProvider.keyBased.filter { $0 != generation.provider && uses($0) }
+    }
+}
+
+/// What the user is told before OpenCode is first written to settings.
+///
+/// Settings store the provider by name, and releases from before OpenCode
+/// support cannot decode a file that names it: they start on defaults and
+/// overwrite the file, and every custom mode in it, on the next edit. This
+/// build cannot change that, so the choice is confirmed once, with the risk and
+/// the backup stated. After that the file already names OpenCode and choosing
+/// it again adds no risk, so the question is not repeated.
+enum OpenCodeDisclosure {
+    static let title = "Use OpenCode for rewrites?"
+    static let confirm = "Use OpenCode"
+    static let message = "OpenCode bills each rewrite to your OpenCode balance. "
+        + "Versions of Sable from before OpenCode support can't read settings that use it. "
+        + "If you go back to one, it starts with default settings and can overwrite your modes. "
+        + "Sable keeps a copy of your current settings at ~/.config/sable/settings.before-opencode.json."
+
+    static func isNeeded(choosing provider: GenerationProvider, in settings: SableSettings) -> Bool {
+        provider == .openCode && !settings.uses(.openCode)
     }
 }
 

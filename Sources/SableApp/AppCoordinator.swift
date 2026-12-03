@@ -19,7 +19,9 @@ final class AppCoordinator {
     private let overlay = OverlayPanelController()
     private let selectionCapture = SelectionCapture()
     private let connection: any ChatGPTConnecting
-    private let keyStore: any OpenRouterKeyStore
+    /// One protected key store per key-based provider. Each store owns its own
+    /// file, so a provider is only ever handed its own key.
+    private let keyStores: [GenerationProvider: any APIKeyStore]
     private let catalog: DirectGenerationModelCatalog
     private let generation: any TextGenerating
     private var settings = SableSettings.standard
@@ -36,25 +38,31 @@ final class AppCoordinator {
     private var runRoute: RunRoute?
     private var allowsStartupWindow = true
     private var connectionTask: Task<Void, Never>?
-    private var keyTask: Task<Void, Never>?
+    /// Key writes are serialized per provider; see `saveAPIKey`.
+    private var keyTasks: [GenerationProvider: Task<Void, Never>] = [:]
     private var startupTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var catalogTasks: [GenerationProvider: Task<Void, Never>] = [:]
     private var catalogRevisions: [GenerationProvider: UUID] = [:]
     private var connectionRevision = UUID()
-    private var keyRevision = UUID()
+    private var keyRevisions: [GenerationProvider: UUID] = [:]
     private var providerChoiceRevision = UUID()
     private var settingsSubscription: AnyCancellable?
 
     init(connection: any ChatGPTConnecting = ChatGPTConnection(),
-         keyStore: any OpenRouterKeyStore = FileOpenRouterKeyStore()) {
+         openRouterKeyStore: any APIKeyStore = FileAPIKeyStore(file: \.openRouterKey),
+         openCodeKeyStore: any APIKeyStore = FileAPIKeyStore(file: \.openCodeKey)) {
         self.connection = connection
-        self.keyStore = keyStore
-        let sharedCatalog = DirectGenerationModelCatalog(connection: connection, keyStore: keyStore)
+        keyStores = [.openRouter: openRouterKeyStore, .openCode: openCodeKeyStore]
+        // Settings and every adapter share one catalog, so a list loaded for a
+        // picker is the same one a rewrite resolves or explains a failure from.
+        let sharedCatalog = DirectGenerationModelCatalog(connection: connection, keyStore: openRouterKeyStore,
+                                                         openCodeKeyStore: openCodeKeyStore)
         catalog = sharedCatalog
         generation = GenerationService(
             chatGPT: ChatGPTGenerationAdapter(connection: connection, catalog: sharedCatalog),
-            openRouter: OpenRouterGenerationAdapter(keyStore: keyStore, catalog: sharedCatalog)
+            openRouter: OpenRouterGenerationAdapter(keyStore: openRouterKeyStore, catalog: sharedCatalog),
+            openCode: OpenCodeGenerationAdapter(keyStore: openCodeKeyStore, catalog: sharedCatalog)
         )
     }
 
@@ -97,7 +105,10 @@ final class AppCoordinator {
     func start() {
         try? RunTempDirectory.deleteStaleRuns()
         let hasSettings = FileManager.default.fileExists(atPath: settingsStore.settingsURL.path)
-        settings = (try? settingsStore.load()) ?? .standard
+        // A file this build cannot read is copied aside before the defaults that
+        // stand in for it can be autosaved over it.
+        let loaded = settingsStore.loadPreservingUnreadableFile()
+        settings = loaded.settings
         // Only genuinely new installs default to the now-concrete direct path.
         // Existing files retain their provider, custom modes, IDs and CLI values.
         if !hasSettings {
@@ -110,6 +121,11 @@ final class AppCoordinator {
         let model = mainWindow.model
         model.applyLoadedSettings(settings)
         model.settingsURL = settingsStore.settingsURL
+        if loaded.isFallback {
+            model.settingsNotice = "Sable couldn't read its settings file and started with defaults. "
+                + (loaded.preservedCopy.map { "Your previous file was kept at \($0.path)." }
+                    ?? "It could not keep a copy; move the file aside before changing anything here.")
+        }
         model.setRecords(records)
         model.onSaveSettings = { [weak self] in self?.saveSettings($0) }
         model.onClearHistory = { [weak self] in self?.clearHistory() }
@@ -121,8 +137,8 @@ final class AppCoordinator {
         model.onCancelChatGPTSignIn = { [weak self] in self?.cancelChatGPTSignIn() }
         model.onDisconnectChatGPT = { [weak self] in self?.disconnectChatGPT() }
         model.onRefreshModels = { [weak self] in self?.refreshModels($0) }
-        model.onSaveOpenRouterKey = { [weak self] in self?.saveOpenRouterKey($0) }
-        model.onRemoveOpenRouterKey = { [weak self] in self?.saveOpenRouterKey(nil) }
+        model.onSaveAPIKey = { [weak self] provider, key in self?.saveAPIKey(key, for: provider) }
+        model.onRemoveAPIKey = { [weak self] provider in self?.saveAPIKey(nil, for: provider) }
         // Observe provider intent immediately, before the UI's debounced disk
         // save. A sign-in completion must not overwrite a newer provider choice.
         settingsSubscription = model.$settings.map(\.generation).removeDuplicates().dropFirst()
@@ -166,21 +182,34 @@ final class AppCoordinator {
         refreshPermissions()
         if settings.generation.provider == .legacyCLI { detectCodexModels() }
         let revision = connectionRevision
-        let initialKeyRevision = keyRevision
+        let initialKeyRevisions = keyRevisions
         startupTask = Task { [weak self] in
             guard let self else { return }
             let status = await connection.status()
             guard !Task.isCancelled else { return }
             if connectionRevision == revision { model.connectionStatus = status }
-            let hasKey = (try? await keyStore.hasKey()) ?? false
-            guard !Task.isCancelled else { return }
-            if keyRevision == initialKeyRevision { model.hasOpenRouterKey = hasKey }
+            for (provider, store) in keyStores {
+                // Only whether a key exists is read here, never the key.
+                let isSaved = (try? await store.hasKey()) ?? false
+                guard !Task.isCancelled else { return }
+                // A save or removal made meanwhile already published newer state.
+                if keyRevisions[provider] == initialKeyRevisions[provider] {
+                    model.apiKeys[provider, default: APIKeyState()].isSaved = isSaved
+                }
+            }
             // Routine startup stays quiet once setup is complete. No browser or
             // permission prompt is part of loading a saved connection.
             let provider = model.settings.generation.provider
-            let connected = provider == .chatGPT ? status.planUsageEnabled && !status.needsReconnect
-                : provider == .openRouter ? hasKey : true
-            if allowsStartupWindow, !model.accessibilityOK || !connected {
+            let connected: Bool
+            switch provider {
+            case .chatGPT: connected = status.planUsageEnabled && !status.needsReconnect
+            case .openRouter, .openCode: connected = model.apiKey(for: provider).isSaved
+            case .legacyCLI: connected = true
+            }
+            // Running on stand-in defaults is never quiet: the notice in
+            // Settings is the only thing telling the user their modes are not
+            // gone, only unread.
+            if allowsStartupWindow, !model.accessibilityOK || !connected || loaded.isFallback {
                 showMainWindow()
                 model.section = .settings
             }
@@ -193,7 +222,7 @@ final class AppCoordinator {
         statusTask?.cancel()
         connectionRevision = UUID()
         connectionTask?.cancel()
-        keyTask?.cancel()
+        for task in keyTasks.values { task.cancel() }
         for task in catalogTasks.values { task.cancel() }
     }
 
@@ -448,28 +477,35 @@ final class AppCoordinator {
         }
     }
 
-    private func saveOpenRouterKey(_ secret: ConnectionSecret?) {
-        let predecessor = keyTask
+    /// Saves (or, with nil, removes) one key-based provider's API key. The
+    /// secret goes from the entry field straight to that provider's protected
+    /// store and is never published back; the window model only learns whether
+    /// a key exists.
+    private func saveAPIKey(_ secret: ConnectionSecret?, for provider: GenerationProvider) {
+        guard let store = keyStores[provider] else { return }
+        let predecessor = keyTasks[provider]
         let revision = UUID()
-        keyRevision = revision
-        invalidateCatalog(.openRouter)
-        mainWindow.model.openRouterKeyIssue = nil
+        keyRevisions[provider] = revision
+        // A different key can see a different model list.
+        invalidateCatalog(provider)
+        mainWindow.model.apiKeys[provider, default: APIKeyState()].issue = nil
         // Serialize writes instead of canceling an actor write after it began.
         // The latest action always wins on disk, and only it publishes UI state.
-        keyTask = Task { [weak self] in
+        keyTasks[provider] = Task { [weak self] in
             await predecessor?.value
-            guard let self, keyRevision == revision, !Task.isCancelled else { return }
+            guard let self, keyRevisions[provider] == revision, !Task.isCancelled else { return }
             do {
-                if let secret { try await keyStore.saveKey(secret) }
-                else { try await keyStore.removeKey() }
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                let hasKey = try await keyStore.hasKey()
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                mainWindow.model.hasOpenRouterKey = hasKey
-                await catalog.invalidate(provider: .openRouter)
+                if let secret { try await store.saveKey(secret) }
+                else { try await store.removeKey() }
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                let isSaved = try await store.hasKey()
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                mainWindow.model.apiKeys[provider, default: APIKeyState()].isSaved = isSaved
+                await catalog.invalidate(provider: provider)
             } catch {
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                mainWindow.model.openRouterKeyIssue = "Could not update the protected OpenRouter key. Check ~/.config/sable permissions and try again."
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                mainWindow.model.apiKeys[provider, default: APIKeyState()].issue =
+                    "Could not update the protected \(provider.displayName) key. Check ~/.config/sable permissions and try again."
             }
         }
     }

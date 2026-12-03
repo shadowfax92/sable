@@ -119,6 +119,14 @@ struct OverlayFailure: Equatable {
             return providerFailure(failure, route: route)
         case .missingOpenRouterKey:
             return OverlayFailure(title: "Add your OpenRouter key", message: message, primaryAction: .openSettings)
+        case .missingOpenCodeKey:
+            return OverlayFailure(title: "Add your OpenCode key", message: message, primaryAction: .openSettings)
+        case .missingOpenCodeModel:
+            // Nothing was sent. The model is chosen where the run's selection
+            // lives, which `chooseModel` resolves from the route.
+            return OverlayFailure(title: "Choose an OpenCode model",
+                                  message: joined("Sable does not pick an OpenCode model for you.", missingModelLocation(route)),
+                                  primaryAction: .chooseModel)
         case .modelUnavailable:
             // Thrown only by OpenRouter's local catalog check.
             return OverlayFailure(title: "OpenRouter doesn't list \(route?.model ?? "this model")",
@@ -173,19 +181,27 @@ struct OverlayFailure: Equatable {
                                   primaryAction: .chooseModel, showsChatGPTIdentity: isChatGPT, requestID: requestID)
         }
 
-        if failure.provider == .openRouter {
+        // Key-based providers: the recovery for a refused key or an empty
+        // balance is the key in Settings; anything else may pass on a retry.
+        if failure.provider == .openRouter || failure.provider == .openCode {
+            let isOpenCode = failure.provider == .openCode
             switch status {
             case 402:
-                return OverlayFailure(title: "OpenRouter credits ran out", message: message,
-                                      primaryAction: .openSettings, requestID: requestID)
+                return OverlayFailure(title: isOpenCode ? "OpenCode balance ran out" : "OpenRouter credits ran out",
+                                      message: message, primaryAction: .openSettings, requestID: requestID)
             case 401:
-                return OverlayFailure(title: "OpenRouter rejected the key", message: message,
+                return OverlayFailure(title: "\(name) rejected the key", message: message,
+                                      primaryAction: .openSettings, requestID: requestID)
+            case 403 where isOpenCode:
+                // The key's permissions or a free-tier model: repeating the
+                // same request cannot succeed, so do not offer a retry.
+                return OverlayFailure(title: "OpenCode denied this request", message: message,
                                       primaryAction: .openSettings, requestID: requestID)
             case 429:
-                return OverlayFailure(title: "OpenRouter is rate limited", message: message,
+                return OverlayFailure(title: "\(name) is rate limited", message: message,
                                       primaryAction: .retry, requestID: requestID)
             default:
-                return OverlayFailure(title: "OpenRouter couldn't finish", message: message,
+                return OverlayFailure(title: "\(name) couldn't finish", message: message,
                                       primaryAction: .retry, requestID: requestID)
             }
         }
@@ -281,6 +297,13 @@ struct OverlayFailure: Equatable {
                 : "Sable picked it automatically. No model is set in Settings."
         }
         return onMode ? "It's set on \(mode)." : "It's the default model in Settings."
+    }
+
+    /// Where to choose a model for a run that had none stored.
+    private static func missingModelLocation(_ route: RunRoute?) -> String {
+        guard let route else { return "" }
+        if route.overridingModeID == nil { return "Choose one in Settings." }
+        return "Choose one on \(route.modeName.isEmpty ? "this mode" : "the \(route.modeName) mode")."
     }
 
     private static func joined(_ sentences: String...) -> String {

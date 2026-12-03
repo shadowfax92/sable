@@ -85,6 +85,11 @@ public enum GenerationError: Error, Equatable, Sendable {
     case notImplemented(GenerationProvider)
     case missingCLIContext
     case missingOpenRouterKey
+    case missingOpenCodeKey
+    /// OpenCode has no automatic selection: its list opens with free models
+    /// Sable cannot call, and a built-in default slug would go stale the way a
+    /// pinned one does. A run with no chosen model stops before any request.
+    case missingOpenCodeModel
     /// An automatic selection found nothing to resolve to.
     case noModels
     /// OpenRouter's catalog does not list the explicit slug. No other provider
@@ -107,15 +112,18 @@ public enum GenerationError: Error, Equatable, Sendable {
 public struct GenerationService: TextGenerating {
     private let chatGPT: any TextGenerating
     private let openRouter: any TextGenerating
+    private let openCode: any TextGenerating
     private let cli: any TextGenerating
 
     public init(
         chatGPT: any TextGenerating = ChatGPTGenerationAdapter(),
         openRouter: any TextGenerating = OpenRouterGenerationAdapter(),
+        openCode: any TextGenerating = OpenCodeGenerationAdapter(),
         cli: any TextGenerating = CLIGenerationAdapter()
     ) {
         self.chatGPT = chatGPT
         self.openRouter = openRouter
+        self.openCode = openCode
         self.cli = cli
     }
 
@@ -125,6 +133,7 @@ public struct GenerationService: TextGenerating {
         switch request.selection.provider {
         case .chatGPT: output = try await chatGPT.rewrite(request)
         case .openRouter: output = try await openRouter.rewrite(request)
+        case .openCode: output = try await openCode.rewrite(request)
         case .legacyCLI: output = try await cli.rewrite(request)
         }
         try Task.checkCancellation()

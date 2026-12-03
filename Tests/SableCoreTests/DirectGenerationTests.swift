@@ -624,7 +624,7 @@ private actor GenerationTestConnection: ChatGPTConnecting {
     func disconnect() throws { throw ConnectionError.notImplemented }
 }
 
-private actor GenerationTestKeys: OpenRouterKeyStore {
+private actor GenerationTestKeys: APIKeyStore {
     var key: ConnectionSecret?
     init(key: String? = "fixture-key") { self.key = key.map(ConnectionSecret.init) }
     func hasKey() -> Bool { key != nil }

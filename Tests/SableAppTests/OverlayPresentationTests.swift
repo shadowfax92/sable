@@ -201,6 +201,66 @@ final class OverlayFailureTests: XCTestCase {
         XCTAssertEqual(result.primaryAction, .chooseModel)
     }
 
+    // MARK: OpenCode
+
+    private func openCodeFailure(status: Int, type: String, listed: Bool? = nil) -> GenerationError {
+        .providerFailure(GenerationFailure(provider: .openCode, status: status, payload: ["error": ["type": type, "message": "synthetic"]],
+                                           requestID: "req_fixture").sending(model: "claude-sonnet-5-5").noting(modelListed: listed))
+    }
+
+    func testOpenCodeSetupFailuresLeadToTheKeyOrTheModel() throws {
+        let key = try XCTUnwrap(OverlayFailure.classify(GenerationError.missingOpenCodeKey, route: RunRoute(provider: .openCode)))
+        XCTAssertEqual(key.title, "Add your OpenCode key")
+        XCTAssertEqual(key.primaryAction, .openSettings)
+        XCTAssertFalse(key.showsChatGPTIdentity)
+
+        let appWide = try XCTUnwrap(OverlayFailure.classify(GenerationError.missingOpenCodeModel,
+                                                            route: RunRoute(provider: .openCode, modeName: "Email")))
+        XCTAssertEqual(appWide.title, "Choose an OpenCode model")
+        XCTAssertEqual(appWide.message, "Sable does not pick an OpenCode model for you. Choose one in Settings.")
+        XCTAssertEqual(appWide.primaryAction, .chooseModel)
+
+        let onMode = try XCTUnwrap(OverlayFailure.classify(
+            GenerationError.missingOpenCodeModel,
+            route: RunRoute(provider: .openCode, modeName: "Email", overridingModeID: UUID())))
+        XCTAssertEqual(onMode.message, "Sable does not pick an OpenCode model for you. Choose one on the Email mode.")
+    }
+
+    func testOpenCodeProviderFailuresKeepTheirOwnTitlesAndRequestID() throws {
+        let route = RunRoute(provider: .openCode, model: "claude-sonnet-5-5", modeName: "Email")
+        let cases: [(status: Int, type: String, title: String, action: OverlayFailure.Action)] = [
+            (401, "AuthError", "OpenCode rejected the key", .openSettings),
+            (402, "CreditsError", "OpenCode balance ran out", .openSettings),
+            (403, "AuthError", "OpenCode denied this request", .openSettings),
+            (429, "RateLimitError", "OpenCode is rate limited", .retry),
+            (500, "server_error", "OpenCode couldn't finish", .retry),
+        ]
+        for item in cases {
+            let result = try XCTUnwrap(OverlayFailure.classify(openCodeFailure(status: item.status, type: item.type), route: route))
+            XCTAssertEqual(result.title, item.title)
+            XCTAssertEqual(result.primaryAction, item.action, item.title)
+            XCTAssertEqual(result.requestID, "req_fixture")
+            XCTAssertFalse(result.showsChatGPTIdentity)
+            XCTAssertFalse(result.message.contains("synthetic"))
+        }
+    }
+
+    /// OpenCode's answer for a slug it does not serve names no field. It is
+    /// shown as a rejected request, and the model becomes the suggestion only
+    /// because the list is known not to show it.
+    func testOpenCodeUnattributedRejectionSuggestsTheModelOnlyWhenUnlisted() throws {
+        let route = RunRoute(provider: .openCode, model: "claude-sonnet-5-5", modeName: "Email", overridingModeID: UUID())
+        let unlisted = try XCTUnwrap(OverlayFailure.classify(openCodeFailure(status: 400, type: "server_error", listed: false), route: route))
+        XCTAssertEqual(unlisted.title, "OpenCode rejected this request")
+        XCTAssertEqual(unlisted.message, "OpenCode rejected this request (HTTP 400). claude-sonnet-5-5 is not in OpenCode's current model list, "
+            + "which may be the cause. It's set on the Email mode.")
+        XCTAssertEqual(unlisted.primaryAction, .chooseModel)
+
+        let listed = try XCTUnwrap(OverlayFailure.classify(openCodeFailure(status: 400, type: "server_error", listed: true), route: route))
+        XCTAssertEqual(listed.title, "OpenCode couldn't finish")
+        XCTAssertEqual(listed.primaryAction, .retry)
+    }
+
     /// The app-wide choice and one mode's override name different models. The
     /// route must carry each run's own model and say which tab stores it.
     func testRouteFollowsTheModeOverrideAndOtherwiseTheAppWideChoice() {

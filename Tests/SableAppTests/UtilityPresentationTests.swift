@@ -160,20 +160,100 @@ final class UtilityPresentationTests: XCTestCase {
 
     // MARK: Model actions
 
-    func testOpenRouterKeyIsTrimmedHandedOffAndNotRetained() {
+    func testAPIKeyIsTrimmedHandedToItsOwnProviderAndNotRetained() {
         let model = MainWindowModel()
-        model.openRouterKeyIssue = "Previous failure"
+        model.apiKeys[.openRouter] = APIKeyState(issue: "Previous failure")
+        model.apiKeys[.openCode] = APIKeyState(issue: "Other provider's failure")
         var received: [String] = []
-        model.onSaveOpenRouterKey = { received.append($0.rawValue) }
+        model.onSaveAPIKey = { provider, key in received.append("\(provider.rawValue):\(key.rawValue)") }
 
-        XCTAssertFalse(model.submitOpenRouterKey("  \n"))
+        XCTAssertFalse(model.submitAPIKey("  \n", for: .openRouter))
         XCTAssertEqual(received, [])
-        XCTAssertEqual(model.openRouterKeyIssue, "Previous failure")
+        XCTAssertEqual(model.apiKey(for: .openRouter).issue, "Previous failure")
 
-        XCTAssertTrue(model.submitOpenRouterKey("  sk-or-test\n"))
-        XCTAssertEqual(received, ["sk-or-test"])
-        XCTAssertNil(model.openRouterKeyIssue)
-        XCTAssertFalse(model.hasOpenRouterKey, "only the coordinator reports a saved key")
+        XCTAssertTrue(model.submitAPIKey("  sk-or-test\n", for: .openRouter))
+        XCTAssertTrue(model.submitAPIKey("oc_sk_test ", for: .openCode))
+        XCTAssertEqual(received, ["openRouter:sk-or-test", "openCode:oc_sk_test"])
+        XCTAssertNil(model.apiKey(for: .openRouter).issue)
+        XCTAssertFalse(model.apiKey(for: .openRouter).isSaved, "only the coordinator reports a saved key")
+        XCTAssertFalse(model.apiKey(for: .openCode).isSaved)
+    }
+
+    func testRemovingAKeyNamesItsProviderAndLeavesTheOtherAlone() {
+        let model = MainWindowModel()
+        model.apiKeys[.openRouter] = APIKeyState(isSaved: true, issue: "Earlier failure")
+        model.apiKeys[.openCode] = APIKeyState(isSaved: true, issue: "Kept")
+        var removed: [GenerationProvider] = []
+        model.onRemoveAPIKey = { removed.append($0) }
+
+        model.removeAPIKey(for: .openRouter)
+        XCTAssertEqual(removed, [.openRouter])
+        XCTAssertNil(model.apiKey(for: .openRouter).issue)
+        XCTAssertEqual(model.apiKey(for: .openCode), APIKeyState(isSaved: true, issue: "Kept"))
+    }
+
+    // MARK: OpenCode
+
+    func testOpenCodeIsAnExplicitChoiceThatResetsTheModel() {
+        XCTAssertEqual(GenerationProvider.settingsOrder, [.chatGPT, .openRouter, .openCode, .legacyCLI])
+        XCTAssertEqual(GenerationProvider.openCode.settingsTitle, "OpenCode")
+        XCTAssertEqual(GenerationProvider.openCode.shortTitle, "OpenCode")
+
+        // A ChatGPT slug means nothing to OpenCode, and the reverse.
+        let chatGPT = GenerationSelection(provider: .chatGPT, model: "gpt-6-luna")
+        XCTAssertEqual(chatGPT.selectingProvider(.openCode), GenerationSelection(provider: .openCode))
+        let openCode = GenerationSelection(provider: .openCode, model: "claude-sonnet-5-5")
+        XCTAssertEqual(openCode.selectingProvider(.chatGPT), GenerationSelection(provider: .chatGPT))
+        XCTAssertEqual(openCode.selectingProvider(.openCode), openCode)
+
+        // A mode's override keeps its CLI harness and alias for a later return.
+        var mode = SableMode(name: "Email", instruction: "", runtimeID: .codex, model: "gpt-5.5")
+        ModeProviderChoice.provider(.openCode).apply(to: &mode)
+        XCTAssertEqual(mode.generation, GenerationSelection(provider: .openCode))
+        XCTAssertEqual(mode.runtimeID, .codex)
+        XCTAssertEqual(mode.model, "gpt-5.5")
+    }
+
+    /// OpenCode has no automatic model, so the row that stores none asks for a
+    /// choice, and a stored slug the list omits stays selected.
+    func testOpenCodeModelMenuAsksForAChoiceAndKeepsAnUnlistedSlug() {
+        let catalog = ModelCatalogState.loaded([GenerationModel(id: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5")])
+        XCTAssertEqual(ModelMenuEntry.entries(catalog: catalog, selected: nil, defaultTitle: "Choose a model…"), [
+            ModelMenuEntry(slug: nil, title: "Choose a model…"),
+            ModelMenuEntry(slug: "claude-sonnet-5-5", title: "Claude Sonnet 5.5"),
+        ])
+        XCTAssertEqual(ModelMenuEntry.entries(catalog: catalog, selected: "retired", defaultTitle: "Choose a model…").last,
+                       ModelMenuEntry(slug: "retired", title: "retired (not listed)"))
+    }
+
+    /// The downgrade risk is stated once: before OpenCode is first written to
+    /// settings, whether app-wide or on a mode. After that the file already
+    /// names it, so choosing it again adds nothing to disclose.
+    func testOpenCodeIsDisclosedOnlyBeforeItsFirstUse() {
+        func settings(appWide: GenerationProvider, mode: GenerationProvider?) -> SableSettings {
+            SableSettings(modes: [SableMode(name: "Email", instruction: "", generation: mode.map { GenerationSelection(provider: $0) })],
+                          generation: GenerationSelection(provider: appWide))
+        }
+        let untouched = settings(appWide: .chatGPT, mode: .openRouter)
+        XCTAssertTrue(OpenCodeDisclosure.isNeeded(choosing: .openCode, in: untouched))
+        XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openRouter, in: untouched))
+        XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openCode, in: settings(appWide: .openCode, mode: nil)))
+        XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openCode, in: settings(appWide: .chatGPT, mode: .openCode)))
+        XCTAssertTrue(OpenCodeDisclosure.message.contains("settings.before-opencode.json"))
+        XCTAssertTrue(OpenCodeDisclosure.message.contains("overwrite your modes"))
+    }
+
+    /// A mode can use a key-based provider the app-wide choice does not. Its
+    /// key row must still appear in Settings.
+    func testSettingsOffersKeysForProvidersOnlyModesUse() {
+        func settings(appWide: GenerationProvider, modes: [GenerationProvider?]) -> SableSettings {
+            SableSettings(modes: modes.map { SableMode(name: "Mode", instruction: "", generation: $0.map { GenerationSelection(provider: $0) }) },
+                          generation: GenerationSelection(provider: appWide))
+        }
+        XCTAssertEqual(settings(appWide: .chatGPT, modes: [nil]).keyProvidersUsedOnlyByModes, [])
+        XCTAssertEqual(settings(appWide: .chatGPT, modes: [.openCode, .openRouter, .chatGPT]).keyProvidersUsedOnlyByModes, [.openRouter, .openCode])
+        // The app-wide provider's key already sits beside its model.
+        XCTAssertEqual(settings(appWide: .openCode, modes: [.openCode, nil]).keyProvidersUsedOnlyByModes, [])
     }
 
     func testConnectStartsSignInWithoutSwitchingProvider() {

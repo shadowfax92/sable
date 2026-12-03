@@ -115,7 +115,7 @@ public enum ConnectionError: Error, Equatable, Sendable, LocalizedError {
         case .remoteRevocationUnconfirmed:
             return "Signed out locally. Remote revocation was not confirmed; disconnect Sable in ChatGPT Settings."
         case .storageUnavailable: return "Sable could not read or save its protected connection files."
-        case .invalidKey: return "Enter a nonempty OpenRouter key without control characters."
+        case .invalidKey: return "Enter a nonempty API key without control characters."
         case .networkUnavailable: return "ChatGPT is temporarily unreachable. Please try again."
         case .invalidDiscovery: return "OpenAI's sign-in configuration could not be verified."
         case .listenerUnavailable: return "Sable could not start the local sign-in callback."

@@ -7,7 +7,8 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
     public let provider: GenerationProvider
     /// Actual admission status; a late SSE failure still has HTTP 200.
     public let status: Int?
-    /// Provider machine code, including OpenRouter numeric error codes as strings.
+    /// Provider machine code, including OpenRouter numeric error codes as strings
+    /// and OpenCode's error type, which is where that API puts its code.
     public let code: String?
     public let parameter: String?
     public let requestID: String?
@@ -28,7 +29,13 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
         // admission failures and response.failed nest the same fields in error.
         let error = (payload["error"] as? [String: Any]) ?? (payload["type"] as? String == "error" ? payload : nil)
         bodyShape = error != nil ? .structured : (payload["detail"] != nil ? .detail : .unknown)
-        let candidate = error?["code"] as? String ?? (error?["code"] as? NSNumber)?.stringValue
+        var candidate = error?["code"] as? String ?? (error?["code"] as? NSNumber)?.stringValue
+        // OpenCode names the failure in `error.type` ("AuthError") and sends no
+        // `code`. Only its nested error object is read: at the top level of a
+        // Responses stream `type` is the event name, not a failure code.
+        if candidate == nil, provider == .openCode {
+            candidate = (payload["error"] as? [String: Any])?["type"] as? String
+        }
         code = Self.safeMetadata(candidate, redacting: credential)
         parameter = Self.safeMetadata(error?["param"] as? String, redacting: credential)
         self.requestID = Self.safeMetadata(requestID, redacting: credential)
@@ -63,7 +70,7 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
     }
 
     public var errorDescription: String? {
-        let name = provider == .openRouter ? "OpenRouter" : "ChatGPT"
+        let name = provider.displayName
         if rejectsModel {
             return "\(name) did not accept the model \(model ?? "this request used"). Choose another model."
         }
@@ -90,9 +97,16 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
         default: break
         }
         switch effectiveStatus {
-        case 401: return "\(name) rejected authentication. Check the selected account or saved key and permissions."
-        case 402: return "OpenRouter has insufficient credit. Check your balance; no other billing path was used."
-        case 403: return "\(name) denied this request. Check account permissions, policy and serving region."
+        case 401:
+            if provider == .openCode { return "OpenCode rejected the API key. It may be expired or revoked. Save a new key in Settings." }
+            return "\(name) rejected authentication. Check the selected account or saved key and permissions."
+        case 402: return "\(name) has insufficient credit. Check your balance; no other billing path was used."
+        case 403:
+            // OpenCode documents exactly two causes for 403 on inference.
+            if provider == .openCode {
+                return "OpenCode denied this request. The key may lack permission to call models, or the model is free-tier and works only inside OpenCode."
+            }
+            return "\(name) denied this request. Check account permissions, policy and serving region."
         case 429: return "\(name) is rate limited. Pause requests and check usage before trying again."
         case 503: return "\(name) is temporarily unavailable. Your connection is preserved; try again later."
         default: break
@@ -120,7 +134,7 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
                       || [45, 46, 47, 91, 93, 95].contains(byte)
               }) else { return nil }
         if let credential, !credential.rawValue.isEmpty, value.contains(credential.rawValue) { return nil }
-        if value.hasPrefix("sk-"), value.count > 20 { return nil }
+        if value.hasPrefix("sk-") || value.hasPrefix("oc_sk_"), value.count > 20 { return nil }
         return value
     }
 }
@@ -133,6 +147,8 @@ extension GenerationError {
         case .notImplemented: return "notImplemented"
         case .missingCLIContext: return "missingCLIContext"
         case .missingOpenRouterKey: return "missingOpenRouterKey"
+        case .missingOpenCodeKey: return "missingOpenCodeKey"
+        case .missingOpenCodeModel: return "missingOpenCodeModel"
         case .noModels: return "noModels"
         case .modelUnavailable: return "modelUnavailable"
         case .accountChanged: return "accountChanged"
@@ -155,6 +171,8 @@ extension GenerationError: LocalizedError {
         case .notImplemented: return "This generation provider is not available yet."
         case .missingCLIContext: return "Advanced CLI generation needs its runtime settings."
         case .missingOpenRouterKey: return "Save an OpenRouter API key in Settings before using OpenRouter."
+        case .missingOpenCodeKey: return "Save an OpenCode API key in Settings before using OpenCode."
+        case .missingOpenCodeModel: return "Choose an OpenCode model. Sable does not pick one for you."
         case .noModels: return "No text models are available for this provider. Check your account and model access."
         case .modelUnavailable: return "OpenRouter does not list the selected model. Choose a model from its catalog."
         case .accountChanged: return "The ChatGPT account changed during this request. Run the rewrite again."

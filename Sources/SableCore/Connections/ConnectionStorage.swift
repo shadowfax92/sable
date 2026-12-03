@@ -22,21 +22,24 @@ public struct ConnectionStorageLocations: Equatable, Sendable {
     public var chatGPTCredentials: URL { directory.appendingPathComponent("chatgpt-credentials.json") }
     public var hostIdentity: URL { directory.appendingPathComponent("host-identity.json") }
     public var openRouterKey: URL { directory.appendingPathComponent("openrouter-key") }
+    public var openCodeKey: URL { directory.appendingPathComponent("opencode-key") }
 }
 
-/// A protected OpenRouter key store, consumed by settings and generation only.
+/// A protected store for one provider's pasted API key, consumed by settings
+/// and generation only. Each key-based provider (OpenRouter, OpenCode) gets its
+/// own instance and its own file, so a key can never be sent to another provider.
 /// hasKey exposes no secret; loadKey is for the transport. Implementations use
 /// ConnectionStorageLocations and atomic 0600 writes, never settings JSON or logs.
-public protocol OpenRouterKeyStore: Sendable {
+public protocol APIKeyStore: Sendable {
     func hasKey() async throws -> Bool
     func loadKey() async throws -> ConnectionSecret?
     func saveKey(_ key: ConnectionSecret) async throws
     func removeKey() async throws
 }
 
-/// Explicit unavailable key configuration; production uses FileOpenRouterKeyStore.
+/// Explicit unavailable key configuration; production uses FileAPIKeyStore.
 /// Every operation fails explicitly instead of pretending a key was saved/removed.
-public struct UnimplementedOpenRouterKeyStore: OpenRouterKeyStore {
+public struct UnimplementedAPIKeyStore: APIKeyStore {
     public init() {}
 
     public func hasKey() async throws -> Bool { throw ConnectionError.notImplemented }
@@ -46,18 +49,22 @@ public struct UnimplementedOpenRouterKeyStore: OpenRouterKeyStore {
 }
 
 /// File-backed key configuration shared by settings and the generation transport.
-/// Only `hasKey` belongs in UI state; the existing key is never returned to a view.
-public actor FileOpenRouterKeyStore: OpenRouterKeyStore {
+/// `file` picks the provider's key file inside the protected directory. Only
+/// `hasKey` belongs in UI state; the existing key is never returned to a view.
+public actor FileAPIKeyStore: APIKeyStore {
     private let files: ProtectedConnectionFiles
+    private let file: URL
 
-    public init(locations: ConnectionStorageLocations = .standard()) {
+    public init(locations: ConnectionStorageLocations = .standard(),
+                file: KeyPath<ConnectionStorageLocations, URL>) {
         files = ProtectedConnectionFiles(locations: locations)
+        self.file = locations[keyPath: file]
     }
 
     public func hasKey() throws -> Bool { try loadKey() != nil }
 
     public func loadKey() throws -> ConnectionSecret? {
-        guard let data = try files.read(files.locations.openRouterKey) else { return nil }
+        guard let data = try files.read(file) else { return nil }
         guard let key = String(data: data, encoding: .utf8), Self.isValid(key) else {
             throw ConnectionError.invalidKey
         }
@@ -66,10 +73,10 @@ public actor FileOpenRouterKeyStore: OpenRouterKeyStore {
 
     public func saveKey(_ key: ConnectionSecret) throws {
         guard Self.isValid(key.rawValue) else { throw ConnectionError.invalidKey }
-        try files.write(Data(key.rawValue.utf8), to: files.locations.openRouterKey)
+        try files.write(Data(key.rawValue.utf8), to: file)
     }
 
-    public func removeKey() throws { try files.remove(files.locations.openRouterKey) }
+    public func removeKey() throws { try files.remove(file) }
 
     private static func isValid(_ key: String) -> Bool {
         !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && key.utf8.count <= 16_384

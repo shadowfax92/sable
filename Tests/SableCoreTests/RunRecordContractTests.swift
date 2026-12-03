@@ -82,7 +82,7 @@ final class RunRecordContractTests: XCTestCase {
 
     func testNewStatusesAndProviderMetadataRoundTrip() throws {
         let statuses: [(RunStatus, String)] = [(.review, "Review"), (.pasted, "Pasted"), (.discarded, "Discarded")]
-        let providers: [GenerationProvider] = [.legacyCLI, .chatGPT, .openRouter]
+        let providers: [GenerationProvider] = [.legacyCLI, .chatGPT, .openRouter, .openCode]
         for (status, displayName) in statuses {
             for provider in providers {
                 let record = RunRecord(

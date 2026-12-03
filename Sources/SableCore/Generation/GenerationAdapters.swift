@@ -79,12 +79,12 @@ public struct ChatGPTGenerationAdapter: TextGenerating {
 /// OpenRouter is an explicit paid selection. The app injects its protected key
 /// store; this adapter never writes a key or changes provider/model after failure.
 public struct OpenRouterGenerationAdapter: TextGenerating {
-    private let keyStore: any OpenRouterKeyStore
+    private let keyStore: any APIKeyStore
     private let catalog: any GenerationModelCatalog
     private let httpClient: any GenerationHTTPClient
 
     public init(
-        keyStore: any OpenRouterKeyStore = UnimplementedOpenRouterKeyStore(),
+        keyStore: any APIKeyStore = UnimplementedAPIKeyStore(),
         catalog: (any GenerationModelCatalog)? = nil,
         httpClient: any GenerationHTTPClient = URLSessionGenerationHTTPClient.shared
     ) {
@@ -120,6 +120,54 @@ public struct OpenRouterGenerationAdapter: TextGenerating {
                 url: "https://openrouter.ai/api/v1/chat/completions", secret: key, body: body
             )
             return try await generationTextStream(client: httpClient, request: httpRequest, provider: .openRouter, model: model)
+        }
+    }
+}
+
+/// OpenCode Console's hosted inference, an explicit paid selection billed to the
+/// balance of the workspace that owns the pasted key. Requests go to the Chat
+/// Completions endpoint, which OpenCode documents as serving every paid text
+/// model by translating to the model's own API, so one request shape and the
+/// existing Chat Completions parser reach Claude, GPT and Gemini models alike.
+///
+/// The key comes from the app's protected store and is sent only to
+/// opencode.ai. This adapter never reads the OpenCode CLI's own login, never
+/// writes a key, and never changes provider or model after a failure.
+public struct OpenCodeGenerationAdapter: TextGenerating {
+    private let keyStore: any APIKeyStore
+    private let catalog: any GenerationModelCatalog
+    private let httpClient: any GenerationHTTPClient
+
+    public init(
+        keyStore: any APIKeyStore = UnimplementedAPIKeyStore(),
+        catalog: (any GenerationModelCatalog)? = nil,
+        httpClient: any GenerationHTTPClient = URLSessionGenerationHTTPClient.shared
+    ) {
+        self.keyStore = keyStore
+        self.catalog = catalog ?? DirectGenerationModelCatalog(openCodeKeyStore: keyStore, httpClient: httpClient)
+        self.httpClient = httpClient
+    }
+
+    public func rewrite(_ request: GenerationRequest) async throws -> String {
+        try await directRewrite(catalog: catalog, timeoutSeconds: request.timeoutSeconds) {
+            guard let key = try await keyStore.loadKey(), !key.rawValue.isEmpty else { throw GenerationError.missingOpenCodeKey }
+            // The chosen model is sent as stored and the model list is not
+            // consulted first. See `GenerationModelCatalog`.
+            guard let model = request.selection.model, !model.isEmpty else { throw GenerationError.missingOpenCodeModel }
+            // Text only: no tools, sampling or reasoning options, so nothing
+            // here depends on what one model family happens to accept.
+            var httpRequest = try generationHTTPRequest(
+                url: "https://opencode.ai/inference/openai/v1/chat/completions", secret: key,
+                body: ["model": model, "stream": true,
+                       "messages": [["role": "system", "content": directGenerationInstruction(request)],
+                                    ["role": "user", "content": request.selectedText]]]
+            )
+            // OpenCode asks for a session ID on every request, to route it and
+            // reuse its prompt cache. A rewrite is one self-contained turn, so
+            // each gets its own ID and no two rewrites are linked.
+            httpRequest.setValue("ses_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                                 forHTTPHeaderField: "x-opencode-session")
+            return try await generationTextStream(client: httpClient, request: httpRequest, provider: .openCode, model: model)
         }
     }
 }

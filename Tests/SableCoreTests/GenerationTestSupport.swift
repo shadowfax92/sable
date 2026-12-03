@@ -19,6 +19,16 @@ actor FixtureChatGPTConnection: ChatGPTConnecting {
     func disconnect() throws { throw ConnectionError.notImplemented }
 }
 
+/// An in-memory API key store holding one fixed test string, or no key.
+actor FixtureAPIKeys: APIKeyStore {
+    private var key: ConnectionSecret?
+    init(key: String? = "oc_sk_fixture") { self.key = key.map(ConnectionSecret.init) }
+    func hasKey() -> Bool { key != nil }
+    func loadKey() -> ConnectionSecret? { key }
+    func saveKey(_ key: ConnectionSecret) { self.key = key }
+    func removeKey() { key = nil }
+}
+
 /// Answers by URL path instead of call order, so a test holds whether or not an
 /// adapter consults the model list before, after, or instead of the rewrite
 /// request. An unplanned path fails the exchange like a broken transport.

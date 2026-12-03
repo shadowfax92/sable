@@ -156,6 +156,7 @@ private struct ModeDetail: View {
     @EnvironmentObject private var model: MainWindowModel
     @Binding var mode: SableMode
     @State private var showsProvider: Bool
+    @State private var confirmsOpenCode = false
 
     init(mode: Binding<SableMode>) {
         _mode = mode
@@ -225,7 +226,15 @@ private struct ModeDetail: View {
 
         Picker("Provider", selection: Binding(
             get: { ModeProviderChoice(mode) },
-            set: { $0.apply(to: &mode) }
+            set: { choice in
+                // The first use of OpenCode is confirmed; see `OpenCodeDisclosure`.
+                if case .provider(let provider) = choice,
+                   OpenCodeDisclosure.isNeeded(choosing: provider, in: model.settings) {
+                    confirmsOpenCode = true
+                } else {
+                    choice.apply(to: &mode)
+                }
+            }
         )) {
             Text("Use default (\(model.settings.generation.provider.settingsTitle))")
                 .tag(ModeProviderChoice.inherit)
@@ -233,6 +242,9 @@ private struct ModeDetail: View {
             ForEach(GenerationProvider.settingsOrder, id: \.self) { provider in
                 Text(provider.settingsTitle).tag(ModeProviderChoice.provider(provider))
             }
+        }
+        .openCodeDisclosure(isPresented: $confirmsOpenCode) {
+            ModeProviderChoice.provider(.openCode).apply(to: &mode)
         }
 
         switch effective.provider {
@@ -246,12 +258,14 @@ private struct ModeDetail: View {
                     model: $mode.model
                 )
             }
-        case .chatGPT, .openRouter:
+        case .chatGPT, .openRouter, .openCode:
             if mode.generation == nil {
                 Text("Uses the model chosen in Settings.")
                     .foregroundStyle(.secondary)
             } else if effective.provider == .chatGPT {
                 ChatGPTModelPicker(selection: overrideModel, defaultTitle: "Account default")
+            } else if effective.provider == .openCode {
+                OpenCodeModelPicker(selection: overrideModel)
             } else {
                 OpenRouterModelField(selection: overrideModel)
             }
