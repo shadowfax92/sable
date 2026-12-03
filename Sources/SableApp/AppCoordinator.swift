@@ -10,8 +10,6 @@ import SableCore
 /// behind injected core seams. Nothing starts OAuth until the user asks.
 @MainActor
 final class AppCoordinator {
-    private enum Entry { case picker, mode(SableMode) }
-
     /// The only path to the settings file. See `settings` and `saveSettings`.
     private let persistence = SettingsPersistence()
     private let historyStore = RunHistoryStore()
@@ -31,8 +29,11 @@ final class AppCoordinator {
     /// that failed to save. What runs is always what the file holds.
     private var settings: SableSettings { persistence.saved }
     private var records: [RunRecord] = []
+    /// The current interaction's mode, as resolved from the saved settings by
+    /// `begin`, `switchMode` or `runActive`. It is presentation state for the
+    /// overlay. A request never trusts it: `runActive` resolves its id again.
     private var activeMode: SableMode?
-    private var entry: Entry = .picker
+    private var entry: RewriteEntry = .picker
     private var selectedText = ""
     private var usesPill = false
     private var retryInput: String?
@@ -244,9 +245,7 @@ final class AppCoordinator {
     }
 
     private func triggerMode(id: UUID) {
-        savePendingSettingsEdits()
-        guard let mode = settings.mode(withID: id) else { return }
-        begin(.mode(mode))
+        begin(.mode(id))
     }
 
     /// A rewrite reads the saved settings, and the window saves 0.4 s after the
@@ -254,14 +253,22 @@ final class AppCoordinator {
     /// pressed right after a change runs on that change. If the edit cannot be
     /// saved it is undone and the rewrite runs on the previous settings, with
     /// the failure shown. Either way the rewrite uses what the file holds.
+    /// `begin` is the only caller: one flush per rewrite start.
     private func savePendingSettingsEdits() {
         let edited = mainWindow.model.settings
         if edited != settings { saveSettings(edited) }
     }
 
-    private func begin(_ entry: Entry, retryInput: String? = nil) {
-        savePendingSettingsEdits()
+    /// Starts every rewrite: the picker shortcut, a mode's shortcut and Try
+    /// again. The entry names a mode by id, and the mode is looked up here,
+    /// after pending edits are saved. That order is what makes Try again use a
+    /// provider or model the user changed after the run failed, instead of the
+    /// mode as it was when that run started.
+    private func begin(_ entry: RewriteEntry, retryInput: String? = nil) {
         allowsStartupWindow = false
+        savePendingSettingsEdits()
+        let target = entry.target(in: settings)
+        guard target != .deletedMode else { return stopForDeletedMode() }
         // Capture identity before dismissing the old panel or presenting Sable.
         let source = NativeInteractionDelivery.captureSource()
         interaction.cancel(restoreFocus: false, finalText: overlay.model.reviewSession?.state.text)
@@ -270,7 +277,7 @@ final class AppCoordinator {
         self.retryInput = retryInput
         lastInput = retryInput ?? ""
         usesPill = false
-        if case let .mode(mode) = entry { activeMode = mode }
+        if case let .mode(mode) = target { activeMode = mode }
         else { activeMode = nil }
         selectedText = ""
         runRoute = nil
@@ -290,8 +297,9 @@ final class AppCoordinator {
             case .picker:
                 overlay.presentPicker(selectedText: text, modes: current.modes,
                                       initialModeID: current.defaultMode?.id, interactionID: id)
-            case let .mode(mode):
-                activeMode = mode
+            case .mode:
+                // Resolved from the saved settings by `begin`, moments ago.
+                guard let mode = activeMode else { return }
                 usesPill = !mode.requiresInput && current.resultHandling(for: mode) == .quickCopy
                 if !mode.requiresInput && text.isEmpty {
                     overlay.showNotice(.message(title: "No text selected", detail: "Select text, then try again."), interactionID: id)
@@ -331,8 +339,17 @@ final class AppCoordinator {
         if !mode.requiresInput { runActive(input: "") }
     }
 
+    /// Sends the request. The overlay can wait on an instruction for as long
+    /// as the user likes, and the mode can be edited or deleted meanwhile, so
+    /// the mode is resolved by id against the saved settings once more here.
+    /// This is the one place a request starts, which makes "a rewrite uses the
+    /// mode as saved" hold for the hotkey, the picker and Try again alike.
     private func runActive(input: String) {
-        guard let id = interaction.interactionID, let mode = activeMode else { return }
+        guard let id = interaction.interactionID, let active = activeMode else { return }
+        guard case let .mode(mode) = RewriteEntry.mode(active.id).target(in: settings) else {
+            return stopForDeletedMode()
+        }
+        activeMode = mode
         guard mode.requiresInput || !selectedText.isEmpty else {
             overlay.showNotice(.message(title: "No text selected", detail: "Select text, then try again."), interactionID: id)
             return
@@ -348,11 +365,22 @@ final class AppCoordinator {
         updateStatus("Idle")
     }
 
+    /// The mode a rewrite was about to use has been deleted. Ends whatever is
+    /// open and says so. No request is sent. The notice is shown after the
+    /// cancel and belongs to no interaction, so closing that interaction does
+    /// not take the notice down with it.
+    private func stopForDeletedMode() {
+        cancelActive()
+        overlay.showNotice(.message(title: "That mode was deleted", detail: "Nothing was sent."), interactionID: nil)
+    }
+
     private func handleFailureAction(_ action: OverlayFailure.Action, id: UUID) {
         guard interaction.interactionID == id else { return }
         switch action {
         case .retry:
-            if let activeMode { begin(.mode(activeMode), retryInput: lastInput) }
+            // By id, with the failed run's input. `begin` looks the mode up
+            // again, so the retry runs it as saved now.
+            if let activeMode { begin(.mode(activeMode.id), retryInput: lastInput) }
             else { begin(entry) }
         case .openSettings:
             interaction.cancel(restoreFocus: false)

@@ -201,6 +201,42 @@ final class ExplicitModelRoutingTests: XCTestCase {
         }
     }
 
+    /// A run fails, the user changes the mode's model, the change is saved, and
+    /// the same mode is run again by id. The second request must carry the
+    /// changed model. `AppCoordinator.begin` and `runActive` resolve a retried
+    /// mode exactly this way: by id, from `SettingsPersistence.saved`.
+    @MainActor
+    func testARunAfterASavedModelChangeSendsTheChangedModel() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let persistence = SettingsPersistence(store: SableSettingsStore(url: directory.appendingPathComponent("settings.json")))
+        _ = persistence.load()
+        var mode = SableMode(name: "Fix Grammar", instruction: "Fix spelling and grammar.")
+        mode.generation = GenerationSelection(provider: .chatGPT, model: pinned)
+        try persistence.save(SableSettings(modes: [mode], generation: GenerationSelection(provider: .chatGPT, model: appWide)))
+
+        let failing = RoutedGenerationHTTP(["/v1/responses": .json(#"{"error":{"code":"server_error","message":"synthetic"}}"#, status: 500)])
+        let atFirstRun = try XCTUnwrap(persistence.saved.mode(withID: mode.id))
+        let failed = try await fixtureRun(mode: atFirstRun, settings: persistence.saved,
+                                          generation: GenerationService(chatGPT: adapter(failing)), testCase: self)
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(try failing.body(of: "/v1/responses")["model"] as? String, pinned)
+
+        var changed = persistence.saved
+        changed.modes[0].generation?.model = "gpt-6.2-sol"
+        try persistence.save(changed)
+
+        let http = RoutedGenerationHTTP(["/v1/responses": .sse(success)])
+        let asSavedNow = try XCTUnwrap(persistence.saved.mode(withID: mode.id))
+        let retried = try await fixtureRun(mode: asSavedNow, settings: persistence.saved,
+                                           generation: GenerationService(chatGPT: adapter(http)), testCase: self)
+        XCTAssertEqual(retried.status, .review, retried.errorMessage ?? "")
+        XCTAssertEqual(retried.model, "gpt-6.2-sol")
+        XCTAssertEqual(try http.body(of: "/v1/responses")["model"] as? String, "gpt-6.2-sol")
+        XCTAssertEqual(http.paths, ["/v1/responses"])
+    }
+
     /// History keeps the identifiers of a provider rejection, including the slug
     /// that was sent, so the cause can be established after the overlay is gone.
     @MainActor
