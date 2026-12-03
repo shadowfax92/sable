@@ -19,6 +19,16 @@ final class ChatGPTSignInIntentTests: XCTestCase {
         }
     }
 
+    /// Opting in to ChatGPT means choosing the provider. When ChatGPT is already
+    /// the provider, a first connect (for example after Disconnect) has nothing
+    /// to adopt and must not clear the model the user chose.
+    func testFirstConnectKeepsAnExplicitChatGPTModel() {
+        let intent = ChatGPTSignInIntent(startingStatus: ConnectionStatus())
+        let verified = ConnectionStatus(activeAccount: account, planUsageEnabled: true)
+        let chosen = GenerationSelection(provider: .chatGPT, model: "owner-chosen-model")
+        XCTAssertEqual(intent.selection(after: verified, current: chosen, providerChoiceUnchanged: true), chosen)
+    }
+
     func testReconnectPreservesExistingOpenRouterProviderAndModel() {
         let intent = ChatGPTSignInIntent(startingStatus: ConnectionStatus(activeAccount: account, needsReconnect: true))
         let renewed = ConnectionStatus(activeAccount: account, planUsageEnabled: true)
