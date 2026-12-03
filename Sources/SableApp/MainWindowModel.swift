@@ -119,6 +119,15 @@ final class MainWindowModel: ObservableObject {
     /// running on defaults. Shown at the top of Settings so that state is never
     /// mistaken for the user's own configuration.
     @Published var settingsNotice: String?
+    /// True for the whole session after such a launch. The OpenCode
+    /// confirmation reads it: the copy it would otherwise promise is of a
+    /// readable settings file, and this session may not have one.
+    @Published var startedOnUnreadableSettings = false
+    /// Why the last settings save failed, or nil once a save has succeeded.
+    /// The failed change is already undone on screen (`settingsSaveFailed`), so
+    /// this is the only trace of it: a banner on every tab and the full text in
+    /// Settings.
+    @Published var settingsSaveIssue: String?
     /// Raised by the coordinator after the first sign-in that enables ChatGPT plan
     /// usage. The window shows the "You're using your ChatGPT plan" sheet while
     /// it's true, and its "Got it" button clears it. The coordinator owns the
@@ -182,6 +191,15 @@ final class MainWindowModel: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// Where the settings file is copied before OpenCode is first written to
+    /// it, or nil when this session cannot promise that copy. The store copies
+    /// only a file it can read. After a launch on an unreadable file there may
+    /// be none, and that file has its own `settings.unreadable-…` copy.
+    var preOpenCodeCopyURL: URL? {
+        guard !startedOnUnreadableSettings, let settingsURL else { return nil }
+        return SableSettingsStore(url: settingsURL).preOpenCodeCopyURL
+    }
+
     func modelCatalog(for provider: GenerationProvider) -> ModelCatalogState {
         modelCatalogs[provider] ?? .idle
     }
@@ -213,6 +231,14 @@ final class MainWindowModel: ObservableObject {
         cancellables.removeAll()
         self.settings = settings
         attachAutoSave()
+    }
+
+    /// A save failed. Puts the editable settings back to `saved`, the last ones
+    /// the file holds, so the window never shows a provider, model or mode edit
+    /// that is not in effect. Applying them does not trigger another save.
+    func settingsSaveFailed(revertingTo saved: SableSettings, issue: String) {
+        applyLoadedSettings(saved)
+        settingsSaveIssue = issue
     }
 
     func revealModel(ofMode id: UUID) {

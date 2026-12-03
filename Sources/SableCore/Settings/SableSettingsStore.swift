@@ -14,6 +14,17 @@ import Foundation
 /// - `settings.before-opencode.json`: the last file every older build can
 ///   still read, kept when a save first writes OpenCode (`save`).
 public final class SableSettingsStore {
+    public enum SaveError: Error {
+        /// The copy that must exist before OpenCode is first written could not
+        /// be made, so nothing was written. Distinct from a failed write of the
+        /// settings file because the remedy differs: the previous settings are
+        /// intact and only the OpenCode choice was refused.
+        case preOpenCodeCopyFailed(copy: URL, underlying: Error)
+    }
+
+    /// File name of the copy kept when a save first writes OpenCode.
+    public static let preOpenCodeCopyName = "settings.before-opencode.json"
+
     /// What app start got from the settings file.
     public struct Loaded {
         public let settings: SableSettings
@@ -36,7 +47,7 @@ public final class SableSettingsStore {
     /// The copy of the last settings file written before OpenCode was first
     /// selected. Releases before OpenCode support can read it.
     public var preOpenCodeCopyURL: URL {
-        url.deletingLastPathComponent().appendingPathComponent("settings.before-opencode.json", isDirectory: false)
+        url.deletingLastPathComponent().appendingPathComponent(Self.preOpenCodeCopyName, isDirectory: false)
     }
 
     public static func defaultURL(
@@ -68,7 +79,7 @@ public final class SableSettingsStore {
         do {
             return Loaded(settings: try load(), isFallback: false, preservedCopy: nil)
         } catch {
-            return Loaded(settings: .standard, isFallback: true, preservedCopy: try? copyUnreadableFileAside())
+            return Loaded(settings: .standard, isFallback: true, preservedCopy: try? preserveUnreadableFile())
         }
     }
 
@@ -97,10 +108,20 @@ public final class SableSettingsStore {
               let data = try? Data(contentsOf: url),
               let current = try? JSONDecoder().decode(SableSettings.self, from: data),
               !current.uses(.openCode) else { return }
-        try data.write(to: preOpenCodeCopyURL, options: .atomic)
+        do {
+            try data.write(to: preOpenCodeCopyURL, options: .atomic)
+        } catch {
+            throw SaveError.preOpenCodeCopyFailed(copy: preOpenCodeCopyURL, underlying: error)
+        }
     }
 
-    private func copyUnreadableFileAside() throws -> URL {
+    /// Copies the settings file aside under its `settings.unreadable-<date>`
+    /// name and returns the copy, or nil when there is no file to keep. Used at
+    /// launch, and again by `SettingsPersistence` while a file whose first copy
+    /// failed is still waiting to be protected.
+    @discardableResult
+    func preserveUnreadableFile() throws -> URL? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data = try Data(contentsOf: url)
         let modified = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
         let formatter = DateFormatter()

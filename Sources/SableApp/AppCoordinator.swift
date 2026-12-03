@@ -12,7 +12,8 @@ import SableCore
 final class AppCoordinator {
     private enum Entry { case picker, mode(SableMode) }
 
-    private let settingsStore = SableSettingsStore()
+    /// The only path to the settings file. See `settings` and `saveSettings`.
+    private let persistence = SettingsPersistence()
     private let historyStore = RunHistoryStore()
     private let hotkeys = HotkeyService()
     private let mainWindow = MainWindowController()
@@ -24,7 +25,11 @@ final class AppCoordinator {
     private let keyStores: [GenerationProvider: any APIKeyStore]
     private let catalog: DirectGenerationModelCatalog
     private let generation: any TextGenerating
-    private var settings = SableSettings.standard
+    /// The settings in effect: the last ones read from or written to disk.
+    /// Rewrites, hotkeys and startup checks read these, never the window's
+    /// editable copy, which can hold a change that has not been saved yet or
+    /// that failed to save. What runs is always what the file holds.
+    private var settings: SableSettings { persistence.saved }
     private var records: [RunRecord] = []
     private var activeMode: SableMode?
     private var entry: Entry = .picker
@@ -104,27 +109,29 @@ final class AppCoordinator {
 
     func start() {
         try? RunTempDirectory.deleteStaleRuns()
-        let hasSettings = FileManager.default.fileExists(atPath: settingsStore.settingsURL.path)
+        let hasSettings = FileManager.default.fileExists(atPath: persistence.settingsURL.path)
         // A file this build cannot read is copied aside before the defaults that
         // stand in for it can be autosaved over it.
-        let loaded = settingsStore.loadPreservingUnreadableFile()
-        settings = loaded.settings
-        // Only genuinely new installs default to the now-concrete direct path.
-        // Existing files retain their provider, custom modes, IDs and CLI values.
-        if !hasSettings {
-            settings.generation = GenerationSelection(provider: .chatGPT)
-            // load() seeds stable mode IDs on disk using the compatibility
-            // default. Persist this deliberate first-install provider choice too.
-            try? settingsStore.save(settings)
-        }
+        let loaded = persistence.load()
         records = (try? historyStore.load()) ?? []
         let model = mainWindow.model
         model.applyLoadedSettings(settings)
-        model.settingsURL = settingsStore.settingsURL
+        model.settingsURL = persistence.settingsURL
         if loaded.isFallback {
+            model.startedOnUnreadableSettings = true
             model.settingsNotice = "Sable couldn't read its settings file and started with defaults. "
                 + (loaded.preservedCopy.map { "Your previous file was kept at \($0.path)." }
-                    ?? "It could not keep a copy; move the file aside before changing anything here.")
+                    ?? "It couldn't keep a copy of that file, so it won't save changes over it. "
+                        + "Move \(persistence.settingsURL.path) aside to start over, or repair it and restart Sable.")
+        }
+        // Only genuinely new installs default to the now-concrete direct path.
+        // Existing files retain their provider, custom modes, IDs and CLI values.
+        if !hasSettings {
+            var firstRun = settings
+            firstRun.generation = GenerationSelection(provider: .chatGPT)
+            // load() seeds stable mode IDs on disk using the compatibility
+            // default. Persist this deliberate first-install provider choice too.
+            if saveSettings(firstRun) { model.applyLoadedSettings(firstRun) }
         }
         model.setRecords(records)
         model.onSaveSettings = { [weak self] in self?.saveSettings($0) }
@@ -199,7 +206,7 @@ final class AppCoordinator {
             }
             // Routine startup stays quiet once setup is complete. No browser or
             // permission prompt is part of loading a saved connection.
-            let provider = model.settings.generation.provider
+            let provider = settings.generation.provider
             let connected: Bool
             switch provider {
             case .chatGPT: connected = status.planUsageEnabled && !status.needsReconnect
@@ -242,11 +249,23 @@ final class AppCoordinator {
     }
 
     private func triggerMode(id: UUID) {
-        guard let mode = mainWindow.model.settings.mode(withID: id) else { return }
+        savePendingSettingsEdits()
+        guard let mode = settings.mode(withID: id) else { return }
         begin(.mode(mode))
     }
 
+    /// A rewrite reads the saved settings, and the window saves 0.4 s after the
+    /// last edit. Saving a pending edit before a rewrite starts means a hotkey
+    /// pressed right after a change runs on that change. If the edit cannot be
+    /// saved it is undone and the rewrite runs on the previous settings, with
+    /// the failure shown. Either way the rewrite uses what the file holds.
+    private func savePendingSettingsEdits() {
+        let edited = mainWindow.model.settings
+        if edited != settings { saveSettings(edited) }
+    }
+
     private func begin(_ entry: Entry, retryInput: String? = nil) {
+        savePendingSettingsEdits()
         allowsStartupWindow = false
         // Capture identity before dismissing the old panel or presenting Sable.
         let source = NativeInteractionDelivery.captureSource()
@@ -271,7 +290,7 @@ final class AppCoordinator {
         switch event {
         case let .captured(id, text, _):
             selectedText = text
-            let current = mainWindow.model.settings
+            let current = settings
             switch entry {
             case .picker:
                 overlay.presentPicker(selectedText: text, modes: current.modes,
@@ -311,9 +330,9 @@ final class AppCoordinator {
 
     private func switchMode(to id: UUID) {
         guard overlay.model.phase == .picking || overlay.model.phase == .input,
-              let mode = mainWindow.model.settings.mode(withID: id) else { return }
+              let mode = settings.mode(withID: id) else { return }
         activeMode = mode
-        overlay.model.configure(mode: mode, selectedText: selectedText, modes: mainWindow.model.settings.modes)
+        overlay.model.configure(mode: mode, selectedText: selectedText, modes: settings.modes)
         if !mode.requiresInput { runActive(input: "") }
     }
 
@@ -324,8 +343,8 @@ final class AppCoordinator {
             return
         }
         lastInput = input
-        runRoute = RunRoute(mode: mode, settings: mainWindow.model.settings)
-        interaction.run(id: id, mode: mode, settings: mainWindow.model.settings, input: input)
+        runRoute = RunRoute(mode: mode, settings: settings)
+        interaction.run(id: id, mode: mode, settings: settings, input: input)
     }
 
     private func cancelActive() {
@@ -412,8 +431,10 @@ final class AppCoordinator {
                                                      providerChoiceUnchanged: providerChoiceRevision == choice)
                     if selection != updated.generation {
                         updated.generation = selection
-                        mainWindow.model.applyLoadedSettings(updated)
-                        saveSettings(updated)
+                        // The window shows ChatGPT only once the file holds
+                        // it. A failed save leaves the previous provider in
+                        // effect and on screen, with the reason.
+                        if saveSettings(updated) { mainWindow.model.applyLoadedSettings(updated) }
                     }
                     if !UserDefaults.standard.bool(forKey: "sable.didShowChatGPTWelcome") {
                         mainWindow.model.showsChatGPTWelcome = true
@@ -561,12 +582,34 @@ final class AppCoordinator {
         else { updateStatus("Could not write the clipboard. The output is still in History.") }
     }
 
-    private func saveSettings(_ newSettings: SableSettings) {
-        let codexChanged = newSettings.runtimePaths.codexPath != settings.runtimePaths.codexPath
-        settings = newSettings
-        try? settingsStore.save(newSettings)
+    /// Every settings write goes through here: the window's autosave, the
+    /// provider adopted after a ChatGPT sign-in, and the first-install default.
+    ///
+    /// New settings take effect only after the write succeeds. On failure the
+    /// previous settings stay in effect, mode shortcuts stay as they were, the
+    /// window is put back to what the file holds, and the reason is shown on
+    /// every tab.
+    /// Without the last two steps the window would show a provider the file
+    /// never received, and lose it without a word at the next launch.
+    @discardableResult
+    private func saveSettings(_ newSettings: SableSettings) -> Bool {
+        let previous = settings
+        do {
+            try persistence.save(newSettings)
+        } catch {
+            // A mode added by the change that just failed is taken back with it.
+            hotkeys.releaseShortcuts(ofModesIn: newSettings.modes, missingFrom: previous.modes)
+            mainWindow.model.settingsSaveFailed(revertingTo: previous, issue: error.localizedDescription)
+            return false
+        }
+        mainWindow.model.settingsSaveIssue = nil
         hotkeys.syncModeHotkeys(newSettings.modes)
-        if codexChanged, newSettings.generation.provider == .legacyCLI { detectCodexModels() }
+        hotkeys.releaseShortcuts(ofModesIn: previous.modes, missingFrom: newSettings.modes)
+        if newSettings.runtimePaths.codexPath != previous.runtimePaths.codexPath,
+           newSettings.generation.provider == .legacyCLI {
+            detectCodexModels()
+        }
+        return true
     }
 
     private func detectCodexModels() {

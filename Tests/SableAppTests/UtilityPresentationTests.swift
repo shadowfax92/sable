@@ -239,8 +239,55 @@ final class UtilityPresentationTests: XCTestCase {
         XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openRouter, in: untouched))
         XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openCode, in: settings(appWide: .openCode, mode: nil)))
         XCTAssertFalse(OpenCodeDisclosure.isNeeded(choosing: .openCode, in: settings(appWide: .chatGPT, mode: .openCode)))
-        XCTAssertTrue(OpenCodeDisclosure.message.contains("settings.before-opencode.json"))
-        XCTAssertTrue(OpenCodeDisclosure.message.contains("overwrite your modes"))
+    }
+
+    /// The dialog states the downgrade risk for both files an older version
+    /// reads, and promises the settings copy only when one will be made.
+    func testOpenCodeDisclosureNamesHistoryAndPromisesOnlyACopyThatWillExist() {
+        let copy = URL(fileURLWithPath: "/tmp/fixture-home/.config/sable/settings.before-opencode.json")
+        let promised = OpenCodeDisclosure.message(copy: copy)
+        XCTAssertTrue(promised.contains("overwrite your modes"), promised)
+        XCTAssertTrue(promised.contains("history that holds an OpenCode run"), promised)
+        XCTAssertTrue(promised.contains("shows an empty history and records no new runs"), promised)
+        XCTAssertTrue(promised.contains("/tmp/fixture-home/.config/sable/settings.before-opencode.json"), promised)
+
+        let unpromised = OpenCodeDisclosure.message(copy: nil)
+        XCTAssertTrue(unpromised.contains("overwrite your modes"), unpromised)
+        XCTAssertTrue(unpromised.contains("history that holds an OpenCode run"), unpromised)
+        XCTAssertFalse(unpromised.contains("copy"), unpromised)
+        XCTAssertFalse(unpromised.contains("before-opencode"), unpromised)
+
+        // A session that started on an unreadable settings file has no readable
+        // file to copy, so the window does not offer the promise.
+        let model = MainWindowModel()
+        model.settingsURL = URL(fileURLWithPath: "/tmp/fixture-home/.config/sable/settings.json")
+        XCTAssertEqual(model.preOpenCodeCopyURL, copy)
+        model.startedOnUnreadableSettings = true
+        XCTAssertNil(model.preOpenCodeCopyURL)
+    }
+
+    /// A failed save puts the window back to the settings still in effect and
+    /// says why. The revert itself must not start another save.
+    func testAFailedSaveRevertsTheWindowAndExplainsWithoutSavingAgain() async throws {
+        let saved = SableSettings(modes: [SableMode(name: "Fix Grammar", instruction: "")],
+                                  generation: GenerationSelection(provider: .chatGPT, model: "gpt-6-luna"))
+        let model = MainWindowModel()
+        model.applyLoadedSettings(saved)
+        var saveRequests: [SableSettings] = []
+        model.onSaveSettings = { saveRequests.append($0) }
+
+        // The optimistic edits the user sees before the save is attempted.
+        model.settings.generation = GenerationSelection(provider: .openCode, model: "claude-sonnet-5-5")
+        model.settings.modes[0].name = "Renamed"
+        model.settingsSaveFailed(revertingTo: saved, issue: "Sable couldn't keep a copy of your settings.")
+
+        XCTAssertEqual(model.settings, saved)
+        XCTAssertEqual(model.settings.generation.provider, .chatGPT)
+        XCTAssertEqual(model.settingsSaveIssue, "Sable couldn't keep a copy of your settings.")
+        // Longer than the autosave debounce: neither the undone edit nor the
+        // revert reaches the save callback.
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertTrue(saveRequests.isEmpty, "\(saveRequests.count) unexpected save(s)")
     }
 
     /// A mode can use a key-based provider the app-wide choice does not. Its

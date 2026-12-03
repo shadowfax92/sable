@@ -14,12 +14,20 @@ struct SettingsPane: View {
 
     var body: some View {
         Form {
-            if let notice = model.settingsNotice {
+            if model.settingsSaveIssue != nil || model.settingsNotice != nil {
                 Section {
-                    Label(notice, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Theme.Palette.warn)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let issue = model.settingsSaveIssue {
+                        Label(issue, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.Palette.error)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let notice = model.settingsNotice {
+                        Label(notice, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.Palette.warn)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -473,11 +481,23 @@ extension View {
     /// mode's override) before OpenCode is first selected. `onConfirm` applies
     /// the choice; cancelling leaves the previous provider in place.
     func openCodeDisclosure(isPresented: Binding<Bool>, onConfirm: @escaping () -> Void) -> some View {
-        confirmationDialog(OpenCodeDisclosure.title, isPresented: isPresented) {
+        modifier(OpenCodeDisclosureDialog(isPresented: isPresented, onConfirm: onConfirm))
+    }
+}
+
+/// A modifier rather than a plain extension because the dialog's text depends
+/// on window state: whether this session can promise the settings copy.
+private struct OpenCodeDisclosureDialog: ViewModifier {
+    @EnvironmentObject private var model: MainWindowModel
+    @Binding var isPresented: Bool
+    let onConfirm: () -> Void
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(OpenCodeDisclosure.title, isPresented: $isPresented) {
             Button(OpenCodeDisclosure.confirm, action: onConfirm)
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(OpenCodeDisclosure.message)
+            Text(OpenCodeDisclosure.message(copy: model.preOpenCodeCopyURL))
         }
     }
 }

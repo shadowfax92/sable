@@ -121,9 +121,9 @@ struct ModesPane: View {
         if model.settings.defaultModeID == id {
             model.settings.defaultModeID = model.settings.modes.first?.id
         }
-        // A registered global shortcut keeps swallowing its key combo even after
-        // the mode is gone, so release it with the mode.
-        KeyboardShortcuts.reset(.mode(id))
+        // The mode's shortcut is released by the coordinator once this deletion
+        // is saved (`HotkeyService.releaseShortcuts`), not here: a save that
+        // fails brings the mode back, and it must still have its shortcut.
         let neighbor = min(index, model.settings.modes.count - 1)
         selectedID = model.settings.modes[neighbor].id
     }

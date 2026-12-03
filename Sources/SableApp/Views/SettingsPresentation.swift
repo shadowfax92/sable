@@ -105,19 +105,34 @@ extension SableSettings {
 
 /// What the user is told before OpenCode is first written to settings.
 ///
-/// Settings store the provider by name, and releases from before OpenCode
-/// support cannot decode a file that names it: they start on defaults and
-/// overwrite the file, and every custom mode in it, on the next edit. This
-/// build cannot change that, so the choice is confirmed once, with the risk and
-/// the backup stated. After that the file already names OpenCode and choosing
-/// it again adds no risk, so the question is not repeated.
+/// Settings and history store the provider by name, and releases from before
+/// OpenCode support cannot decode a file that names it. For settings they
+/// start on defaults and overwrite the file, and every custom mode in it, on
+/// the next edit. For history they show nothing and record nothing, leaving
+/// the file alone unless the user clears it. This build cannot change that, so
+/// the choice is confirmed once, with the risk and the backup stated. After
+/// that the file already names OpenCode and choosing it again adds no risk, so
+/// the question is not repeated.
 enum OpenCodeDisclosure {
     static let title = "Use OpenCode for rewrites?"
     static let confirm = "Use OpenCode"
-    static let message = "OpenCode bills each rewrite to your OpenCode balance. "
-        + "Versions of Sable from before OpenCode support can't read settings that use it. "
-        + "If you go back to one, it starts with default settings and can overwrite your modes. "
-        + "Sable keeps a copy of your current settings at ~/.config/sable/settings.before-opencode.json."
+
+    /// `copy` is where the settings file will be copied before OpenCode is
+    /// written to it, or nil when no such copy will be made. The sentence
+    /// promising it is left out then, so the dialog never promises a file
+    /// that will not exist.
+    static func message(copy: URL?) -> String {
+        var text = "OpenCode bills each rewrite to your OpenCode balance. "
+            + "Versions of Sable from before OpenCode support can't read settings that use OpenCode, "
+            + "or history that holds an OpenCode run. "
+            + "If you go back to one, it starts with default settings and can overwrite your modes. "
+            + "It also shows an empty history and records no new runs; "
+            + "the history file stays intact unless you clear history there."
+        if let copy {
+            text += " Sable first keeps a copy of your current settings at \((copy.path as NSString).abbreviatingWithTildeInPath)."
+        }
+        return text
+    }
 
     static func isNeeded(choosing provider: GenerationProvider, in settings: SableSettings) -> Bool {
         provider == .openCode && !settings.uses(.openCode)

@@ -39,11 +39,19 @@ struct MainView: View {
 
     // MARK: Banner
 
-    /// Accessibility outranks the invite: without it Sable can't read a
-    /// selection at all.
+    /// A failed save outranks everything: the change the user just made was
+    /// undone, and this strip is what says so on the Modes and History tabs.
+    /// Settings shows the full reason itself. Accessibility outranks the
+    /// invite: without it Sable can't read a selection at all.
     @ViewBuilder
     private var banner: some View {
-        if !model.accessibilityOK {
+        if model.settingsSaveIssue != nil, model.section != .settings {
+            Banner(symbol: "exclamationmark.triangle.fill", tint: Theme.Palette.error) {
+                Text("Your last change wasn't saved and was undone.")
+            } actions: {
+                Button("Details") { model.section = .settings }
+            }
+        } else if !model.accessibilityOK {
             Banner(symbol: "exclamationmark.triangle.fill", tint: Theme.Palette.warn) {
                 Text("Sable needs Accessibility to read your selection.")
             } actions: {
