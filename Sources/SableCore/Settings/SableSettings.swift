@@ -110,6 +110,13 @@ public struct SableSettings: Codable, Equatable, Sendable {
         self.attachesScreenshotsForCLI = attachesScreenshotsForCLI
     }
 
+    /// Whether the app-wide selection or any mode's own override names
+    /// `provider`. A provider used by one mode is as much "in use" as the
+    /// app-wide one: its key is needed, and its name is written to the file.
+    public func uses(_ provider: GenerationProvider) -> Bool {
+        generation.provider == provider || modes.contains { $0.generation?.provider == provider }
+    }
+
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let decodedModes = try values.decodeIfPresent([SableMode].self, forKey: .modes) ?? []

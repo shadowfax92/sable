@@ -61,9 +61,20 @@ struct ServerSentEvents {
     }
 }
 
-/// Providers share framing but have different success contracts. In particular,
-/// an OpenRouter stop chunk still needs [DONE], while Responses needs its complete
-/// response fence; seeing text or output_text.done alone is never sufficient.
+/// Providers share framing but have different success contracts, chosen by the
+/// wire protocol the provider speaks. Chat Completions is complete at its stop
+/// chunk and Responses at its completed response fence; seeing text or
+/// output_text.done alone is never sufficient.
+///
+/// Within Chat Completions, strictness about details that do not decide
+/// completeness is still per provider, in three places:
+/// - after the stop chunk, OpenRouter needs `[DONE]`; OpenCode may also simply
+///   end (`textAtEndOfStream`);
+/// - a chunk without `choices`, or a choice without `index`, is rejected for
+///   OpenRouter and ignored or defaulted for OpenCode (`consumeChatCompletions`);
+/// - a missing `Content-Type` is rejected for OpenRouter only
+///   (`generationTextStream`).
+/// A further Chat Completions provider has to choose a side in each.
 struct GenerationStreamConsumer {
     let provider: GenerationProvider
     private var text = ""
@@ -84,7 +95,7 @@ struct GenerationStreamConsumer {
 
     mutating func consume(_ event: ServerSentEvent, status: Int? = nil, requestID: String? = nil, redacting credential: ConnectionSecret? = nil) throws -> String? {
         if event.data == "[DONE]" {
-            guard provider == .openRouter, stopped else { throw GenerationError.interrupted }
+            guard provider.wireProtocol == .chatCompletions, stopped else { throw GenerationError.interrupted }
             return try completedText()
         }
         guard let data = event.data.data(using: .utf8),
@@ -93,11 +104,27 @@ struct GenerationStreamConsumer {
         if payload["error"] != nil || payload["type"] as? String == "error" || event.name == "error" {
             throw GenerationError.providerFailure(GenerationFailure(provider: provider, status: status, payload: payload, requestID: requestID, redacting: credential))
         }
-        switch provider {
-        case .chatGPT: return try consumeResponses(payload, event: event, status: status, requestID: requestID, redacting: credential)
-        case .openRouter: return try consumeOpenRouter(payload)
-        case .legacyCLI: throw GenerationError.invalidResponse
+        switch provider.wireProtocol {
+        case .responses: return try consumeResponses(payload, event: event, status: status, requestID: requestID, redacting: credential)
+        case .chatCompletions: return try consumeChatCompletions(payload)
+        case nil: throw GenerationError.invalidResponse
         }
+    }
+
+    /// The body ended without a terminal event. That is an interrupted stream,
+    /// with one exception.
+    ///
+    /// OpenCode translates Anthropic, Gemini and Responses upstreams into Chat
+    /// Completions, and its docs do not promise the `[DONE]` sentinel on that
+    /// translated stream. A `finish_reason: "stop"` chunk is already the
+    /// provider's statement that the text is whole, and only accounting can
+    /// follow it, so a clean end after it loses nothing. Requiring the sentinel
+    /// would reject a complete answer over a detail that does not bear on
+    /// completeness. A stream that ends before its stop chunk still never
+    /// delivers partial text.
+    func textAtEndOfStream() throws -> String {
+        guard provider == .openCode, stopped else { throw GenerationError.interrupted }
+        return try completedText()
     }
 
     private mutating func consumeResponses(_ payload: [String: Any], event: ServerSentEvent, status: Int?, requestID: String?, redacting credential: ConnectionSecret?) throws -> String? {
@@ -148,13 +175,23 @@ struct GenerationStreamConsumer {
         return nil
     }
 
-    private mutating func consumeOpenRouter(_ payload: [String: Any]) throws -> String? {
-        guard let choices = payload["choices"] as? [[String: Any]] else { throw GenerationError.invalidResponse }
+    private mutating func consumeChatCompletions(_ payload: [String: Any]) throws -> String? {
+        // OpenCode produces this shape by translating other vendors' streams.
+        // Two details that say nothing about whether the answer is whole are
+        // not grounds to reject it: a chunk with no `choices` (it carries no
+        // output) and a choice with no `index` (one choice was requested). The
+        // stop chunk remains the only thing that completes a rewrite.
+        // OpenRouter's stream stays strict.
+        let isTranslated = provider == .openCode
+        guard let choices = payload["choices"] as? [[String: Any]] else {
+            if isTranslated { return nil }
+            throw GenerationError.invalidResponse
+        }
         for choice in choices {
-            guard choice["index"] as? Int == 0 else { throw GenerationError.invalidResponse }
+            guard (choice["index"] as? Int ?? (isTranslated ? 0 : nil)) == 0 else { throw GenerationError.invalidResponse }
             let delta = choice["delta"] as? [String: Any] ?? [:]
             if let refusal = delta["refusal"] as? String, !refusal.isEmpty { throw GenerationError.refused }
-            if delta["tool_calls"] != nil || delta["function_call"] != nil { throw GenerationError.incomplete }
+            if Self.carriesToolCall(delta["tool_calls"]) || Self.carriesToolCall(delta["function_call"]) { throw GenerationError.incomplete }
             if let content = delta["content"] as? String, !content.isEmpty {
                 guard !stopped else { throw GenerationError.invalidResponse }
                 text += content
@@ -168,6 +205,15 @@ struct GenerationStreamConsumer {
             }
         }
         return nil
+    }
+
+    /// JSON `null` and an empty array both mean "no tool call". Gateways that
+    /// fill every delta field send them on plain text chunks, and treating
+    /// those as a tool call would discard an ordinary answer.
+    private static func carriesToolCall(_ value: Any?) -> Bool {
+        guard let value, !(value is NSNull) else { return false }
+        if let calls = value as? [Any] { return !calls.isEmpty }
+        return true
     }
 
     private func completedText() throws -> String {

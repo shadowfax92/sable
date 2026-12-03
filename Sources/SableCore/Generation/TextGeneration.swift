@@ -68,6 +68,14 @@ public struct GenerationModel: Equatable, Identifiable, Sendable {
 
 /// Discovery stays behind the generation module. Account changes invalidate
 /// cached choices; discovery failure cannot trigger a provider switch.
+///
+/// A catalog is advisory. It feeds model pickers, resolves an automatic
+/// selection, and explains a rejection after the fact. It is never a gate: an
+/// explicitly stored model is sent as stored and only the provider can refuse
+/// it. A list says what a provider chooses to display, which can change while
+/// the model keeps working, so it cannot stand in for the provider's answer.
+/// OpenRouter is the one exception: its adapter still refuses a slug its
+/// catalog does not list, because that catalog is its whole routable set.
 public protocol GenerationModelCatalog: Sendable {
     func models(for provider: GenerationProvider) async throws -> [GenerationModel]
 }
@@ -78,7 +86,15 @@ public enum GenerationError: Error, Equatable, Sendable {
     case notImplemented(GenerationProvider)
     case missingCLIContext
     case missingOpenRouterKey
+    case missingOpenCodeKey
+    /// OpenCode has no automatic selection: its list opens with free models
+    /// Sable cannot call, and a built-in default slug would go stale the way a
+    /// pinned one does. A run with no chosen model stops before any request.
+    case missingOpenCodeModel
+    /// An automatic selection found nothing to resolve to.
     case noModels
+    /// OpenRouter's catalog does not list the explicit slug. No other provider
+    /// rejects a model locally; their rejections arrive as `providerFailure`.
     case modelUnavailable
     case accountChanged
     case invalidResponse
@@ -97,15 +113,18 @@ public enum GenerationError: Error, Equatable, Sendable {
 public struct GenerationService: TextGenerating {
     private let chatGPT: any TextGenerating
     private let openRouter: any TextGenerating
+    private let openCode: any TextGenerating
     private let cli: any TextGenerating
 
     public init(
         chatGPT: any TextGenerating = ChatGPTGenerationAdapter(),
         openRouter: any TextGenerating = OpenRouterGenerationAdapter(),
+        openCode: any TextGenerating = OpenCodeGenerationAdapter(),
         cli: any TextGenerating = CLIGenerationAdapter()
     ) {
         self.chatGPT = chatGPT
         self.openRouter = openRouter
+        self.openCode = openCode
         self.cli = cli
     }
 
@@ -115,6 +134,7 @@ public struct GenerationService: TextGenerating {
         switch request.selection.provider {
         case .chatGPT: output = try await chatGPT.rewrite(request)
         case .openRouter: output = try await openRouter.rewrite(request)
+        case .openCode: output = try await openCode.rewrite(request)
         case .legacyCLI: output = try await cli.rewrite(request)
         }
         try Task.checkCancellation()

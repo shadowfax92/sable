@@ -9,7 +9,7 @@
 </div>
 
 Sable is a macOS utility with reusable rewrite modes and global shortcuts.
-ChatGPT and OpenRouter send text directly to their providers. Claude/Codex CLI
+ChatGPT, OpenRouter and OpenCode send text directly to their providers. Claude/Codex CLI
 runtimes remain available as an explicit advanced option. Existing custom modes,
 instructions, model settings and shortcuts are preserved.
 
@@ -74,6 +74,37 @@ the default is `openai/gpt-4.1-mini`. OpenRouter uses your API credit. Failed
 ChatGPT requests never switch to OpenRouter, a CLI, another model or another
 billing path automatically.
 
+For **OpenCode**, select OpenCode in Settings (or on one mode), save an API key
+from your [OpenCode Console](https://opencode.ai) workspace, and choose a model.
+Rewrites use OpenCode's hosted inference and are billed pay-as-you-go to that
+workspace's balance. The key is stored at `~/.config/sable/opencode-key` (0600),
+apart from settings and from the OpenRouter key; Sable never reads the OpenCode
+CLI's own login. There is no automatic model: a run with none chosen stops before
+any request. The menu lists the paid text models your key can use. Free-tier
+models are left out because OpenCode serves them only inside its own client.
+
+Sable asks before the first use of OpenCode, because versions from before
+OpenCode support cannot read settings that name it or history that holds an
+OpenCode run. If you go back to one, it starts with default settings and can
+overwrite your modes. It also shows an empty history and records no new runs;
+the history file stays intact unless you clear history there. Before OpenCode is
+first saved, Sable keeps the last settings file those versions can read at
+`~/.config/sable/settings.before-opencode.json`. If that copy cannot be written,
+OpenCode is not selected and Sable says why.
+
+### The model a rewrite uses
+
+Each mode uses the provider and model chosen in Settings unless the mode sets
+its own under **Provider & model**; Settings names the modes that do. For
+ChatGPT and OpenCode the model you chose is sent as stored: the model list
+fills the menu and never blocks a rewrite, so a model the list omits is marked
+"not listed" and still sent. OpenRouter is the exception. Its list is its whole
+catalog, so Sable refuses a model that list omits before sending anything.
+When a provider rejects a model, the failure names the model, says
+whether it is set on the mode or in Settings, and **Choose model** opens that
+place. History keeps each failure's HTTP status, provider code, request ID and
+the model that was sent.
+
 ## Rewrite and review
 
 1. Grant Accessibility in System Settings → Privacy & Security → Accessibility.
@@ -137,6 +168,14 @@ provider/model and result-handling overrides, and a direct shortcut. Open Modes,
 History or Settings from the utility window; **Cmd-,** opens Settings.
 
 Preferences live in `~/.config/sable/settings.json`; credentials never live there.
+If Sable cannot read that file, it starts with defaults, says so in Settings and
+first keeps the file as `settings.unreadable-<date>.json` beside it. If it cannot
+keep that copy, it saves nothing over the file until the copy succeeds or you
+move the file aside. A file you repair before Sable has saved over it is left
+exactly as you repaired it: Sable saves nothing until you restart it, and the
+restart loads the file.
+A change that cannot be saved is undone on screen, and Sable says why; the
+settings in the file stay in effect.
 New installs select ChatGPT; existing installs keep their provider until an
 explicit choice or successful Continue with ChatGPT. Review is the default for
 both new and existing installs. The advanced CLI section preserves Claude/Codex
@@ -144,7 +183,7 @@ paths, working directory, timeout and per-mode CLI model aliases.
 
 **Screenshots are optional and off by default.** Enable
 `attachesScreenshotsForCLI` only for the advanced CLI path. Capture is deferred
-until such a run starts. ChatGPT/OpenRouter are text-only and never take a
+until such a run starts. ChatGPT, OpenRouter and OpenCode are text-only and never take a
 screenshot, even if that toggle is enabled. Screen Recording permission is needed
 only for that optional CLI attachment; direct rewrites do not require it.
 Accessibility is separate: it supports text selection and paste-back.

@@ -9,7 +9,7 @@ final class ConnectionSecurityTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sable-keys-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
         let locations = ConnectionStorageLocations(directory: directory)
-        let store = FileOpenRouterKeyStore(locations: locations)
+        let store = FileAPIKeyStore(locations: locations, file: \.openRouterKey)
         let empty = try await store.hasKey()
         XCTAssertFalse(empty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
@@ -35,6 +35,36 @@ final class ConnectionSecurityTests: XCTestCase {
         try await store.removeKey()
         let removed = try await store.hasKey()
         XCTAssertFalse(removed)
+    }
+
+    /// Each key-based provider has its own protected file. Saving, replacing or
+    /// removing one provider's key never reads or changes the other's.
+    func testOpenCodeAndOpenRouterKeysAreStoredApartAndPrivately() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sable-keys-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let locations = ConnectionStorageLocations(directory: directory)
+        let openCode = FileAPIKeyStore(locations: locations, file: \.openCodeKey)
+        let openRouter = FileAPIKeyStore(locations: locations, file: \.openRouterKey)
+
+        try await openCode.saveKey(ConnectionSecret("synthetic-opencode-key"))
+        let routerHasKey = try await openRouter.hasKey()
+        XCTAssertFalse(routerHasKey)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["opencode-key"])
+        XCTAssertEqual(try permissions(directory), 0o700)
+        XCTAssertEqual(try permissions(locations.openCodeKey), 0o600)
+
+        try await openRouter.saveKey(ConnectionSecret("synthetic-openrouter-key"))
+        let codeKey = try await openCode.loadKey()
+        let routerKey = try await openRouter.loadKey()
+        XCTAssertEqual(codeKey?.rawValue, "synthetic-opencode-key")
+        XCTAssertEqual(routerKey?.rawValue, "synthetic-openrouter-key")
+
+        try await openCode.removeKey()
+        let codeRemoved = try await openCode.hasKey()
+        let routerKept = try await openRouter.loadKey()
+        XCTAssertFalse(codeRemoved)
+        XCTAssertEqual(routerKept?.rawValue, "synthetic-openrouter-key")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["openrouter-key"])
     }
 
     func testProtectedFilesRejectSymlinkReadsAndKeepReplacementPrivate() throws {

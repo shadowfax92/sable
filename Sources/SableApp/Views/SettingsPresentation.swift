@@ -75,19 +75,67 @@ struct ChatGPTConnectionPresentation: Equatable {
 
 extension GenerationProvider {
     /// Settings menu order. Direct providers first; CLI harnesses are advanced.
-    static let settingsOrder: [GenerationProvider] = [.chatGPT, .openRouter, .legacyCLI]
+    static let settingsOrder: [GenerationProvider] = [.chatGPT, .openRouter, .openCode, .legacyCLI]
 
     var settingsTitle: String {
-        switch self {
-        case .chatGPT: return "ChatGPT"
-        case .openRouter: return "OpenRouter"
-        case .legacyCLI: return "Claude Code or Codex CLI"
-        }
+        self == .legacyCLI ? "Claude Code or Codex CLI" : displayName
     }
 
     /// Compact label for history metadata.
-    var shortTitle: String {
-        self == .legacyCLI ? "CLI" : settingsTitle
+    var shortTitle: String { displayName }
+
+    /// Providers that authenticate with a pasted API key kept in Sable's
+    /// protected store, in menu order.
+    static let keyBased: [GenerationProvider] = [.openRouter, .openCode]
+
+    /// The shape of the provider's keys, as a hint in the empty key field.
+    var keyPlaceholder: String {
+        self == .openCode ? "oc_sk_…" : "sk-or-…"
+    }
+}
+
+extension SableSettings {
+    /// Key-based providers that only a mode's override uses. Settings shows the
+    /// app-wide provider's key beside its model; without these extra rows a
+    /// mode could select a provider whose key has nowhere to be entered.
+    var keyProvidersUsedOnlyByModes: [GenerationProvider] {
+        GenerationProvider.keyBased.filter { $0 != generation.provider && uses($0) }
+    }
+}
+
+/// What the user is told before OpenCode is first written to settings.
+///
+/// Settings and history store the provider by name, and releases from before
+/// OpenCode support cannot decode a file that names it. For settings they
+/// start on defaults and overwrite the file, and every custom mode in it, on
+/// the next edit. For history they show nothing and record nothing, leaving
+/// the file alone unless the user clears it. This build cannot change that, so
+/// the choice is confirmed once, with the risk and the backup stated. After
+/// that the file already names OpenCode and choosing it again adds no risk, so
+/// the question is not repeated.
+enum OpenCodeDisclosure {
+    static let title = "Use OpenCode for rewrites?"
+    static let confirm = "Use OpenCode"
+
+    /// `copy` is where the settings file will be copied before OpenCode is
+    /// written to it, or nil when no such copy will be made. The sentence
+    /// promising it is left out then, so the dialog never promises a file
+    /// that will not exist.
+    static func message(copy: URL?) -> String {
+        var text = "OpenCode bills each rewrite to your OpenCode balance. "
+            + "Versions of Sable from before OpenCode support can't read settings that use OpenCode, "
+            + "or history that holds an OpenCode run. "
+            + "If you go back to one, it starts with default settings and can overwrite your modes. "
+            + "It also shows an empty history and records no new runs; "
+            + "the history file stays intact unless you clear history there."
+        if let copy {
+            text += " Sable first keeps a copy of your current settings at \((copy.path as NSString).abbreviatingWithTildeInPath)."
+        }
+        return text
+    }
+
+    static func isNeeded(choosing provider: GenerationProvider, in settings: SableSettings) -> Bool {
+        provider == .openCode && !settings.uses(.openCode)
     }
 }
 
@@ -111,9 +159,11 @@ struct ModelMenuEntry: Equatable, Identifiable {
     var id: String { slug ?? "" }
 
     /// Menu rows for a catalog and the stored slug, in server order. A stored
-    /// slug the loaded catalog doesn't list stays selectable as "(unavailable)"
-    /// rather than being switched; generation then fails with a clear error. While
-    /// the catalog isn't loaded, its availability is unknown, so no suffix.
+    /// slug the loaded catalog doesn't list stays selected, marked "(not
+    /// listed)", and is never switched. The mark states only what Sable knows:
+    /// the provider's list is advisory and the provider may still serve the
+    /// model, so generation sends it. While the catalog isn't loaded there is
+    /// nothing to compare against, so no suffix.
     static func entries(
         catalog: ModelCatalogState,
         selected: String?,
@@ -127,13 +177,29 @@ struct ModelMenuEntry: Equatable, Identifiable {
         if let selected, !listed.contains(where: { $0.id == selected }) {
             let isLoaded: Bool
             if case .loaded = catalog { isLoaded = true } else { isLoaded = false }
-            entries.append(ModelMenuEntry(slug: selected, title: isLoaded ? "\(selected) (unavailable)" : selected))
+            entries.append(ModelMenuEntry(slug: selected, title: isLoaded ? "\(selected) (not listed)" : selected))
         }
         return entries
     }
 }
 
 // MARK: - Per-mode provider override
+
+extension SableSettings {
+    /// Says which modes ignore the app-wide provider and model, for the Settings
+    /// tab. Nil when every mode inherits. The app-wide model reads as "the model
+    /// Sable uses", and an override lives in another tab, so without this line a
+    /// mode can keep running a different model than the one on screen.
+    var modeOverrideNotice: String? {
+        let names = modes.filter { $0.generation != nil }.map { $0.name.isEmpty ? "Untitled mode" : $0.name }
+        switch names.count {
+        case 0: return nil
+        case 1: return "\(names[0]) uses its own provider and model, set in Modes."
+        case 2, 3: return "\(ListFormatter.localizedString(byJoining: names)) use their own provider and model, set in Modes."
+        default: return "\(names.count) modes use their own provider and model, set in Modes."
+        }
+    }
+}
 
 /// The Modes tab's provider menu. `.inherit` stores `mode.generation = nil`.
 enum ModeProviderChoice: Hashable {

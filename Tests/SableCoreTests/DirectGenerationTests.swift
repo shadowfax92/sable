@@ -490,13 +490,24 @@ final class DirectGenerationTests: XCTestCase {
         }
     }
 
-    func testExplicitDirectModelDoesNotUseLegacyAliasOrFallback() async {
-        let http = ScriptedGenerationHTTP([])
+    func testExplicitDirectModelIsSentVerbatimWithoutSubstitutionOrRetry() async throws {
+        // A slug the provider does not know is still sent exactly as stored. The
+        // provider's refusal comes back typed, and nothing else is tried.
+        let http = ScriptedGenerationHTTP([.init(status: 404, contentType: "application/json",
+                                                 body: Data(#"{"error":{"code":"model_not_found"}}"#.utf8))])
         var request = rewriteRequest()
         request.selection.model = "sonnet"
-        let adapter = testChatGPT(http: http)
-        await expectError(.modelUnavailable) { try await adapter.rewrite(request) }
-        XCTAssertTrue(http.requests.isEmpty)
+        do {
+            _ = try await testChatGPT(http: http).rewrite(request)
+            XCTFail("Expected the provider's rejection")
+        } catch GenerationError.providerFailure(let failure) {
+            XCTAssertEqual(failure.status, 404)
+            XCTAssertTrue(failure.rejectsModel)
+            XCTAssertEqual(failure.model, "sonnet")
+        }
+        XCTAssertEqual(http.requests.map { $0.url!.absoluteString }, ["https://api.openai.com/v1/responses"])
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: http.requests[0].httpBody!) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "sonnet")
     }
 
     func testOpenRouterRequestDefaultAndExplicitModelAndFullCompletion() async throws {
@@ -520,6 +531,41 @@ final class DirectGenerationTests: XCTestCase {
         XCTAssertEqual(calls[1].url!.absoluteString, "https://openrouter.ai/api/v1/chat/completions")
         let explicit = try JSONSerialization.jsonObject(with: calls[2].httpBody!) as! [String: Any]
         XCTAssertEqual((explicit["reasoning"] as? [String: String])?["effort"], "none")
+    }
+
+    /// Gateways that fill every delta field send `tool_calls` and
+    /// `function_call` as JSON null or an empty array on plain text chunks.
+    /// Neither is a tool call, so the answer is delivered. A real tool call
+    /// still ends the rewrite as incomplete.
+    func testOpenRouterTreatsNullAndEmptyToolCallsAsPlainText() async throws {
+        func stream(delta extra: [String: Any]) -> String {
+            var delta: [String: Any] = ["content": "result"]
+            delta.merge(extra) { _, new in new }
+            return sse(["choices": [["index": 0, "delta": delta]]])
+                + sse(["choices": [["index": 0, "delta": extra, "finish_reason": "stop"]]])
+                + "data: [DONE]\n\n"
+        }
+        func adapter(_ body: String) -> OpenRouterGenerationAdapter {
+            OpenRouterGenerationAdapter(keyStore: GenerationTestKeys(), catalog: FixedGenerationCatalog(),
+                                        httpClient: ScriptedGenerationHTTP([.sse(body)]))
+        }
+        let plain: [[String: Any]] = [
+            ["tool_calls": NSNull()],
+            ["tool_calls": [Any]()],
+            ["function_call": NSNull()],
+            ["tool_calls": NSNull(), "function_call": NSNull()],
+        ]
+        for extra in plain {
+            let output = try await adapter(stream(delta: extra)).rewrite(rewriteRequest(.openRouter))
+            XCTAssertEqual(output, "result", "\(extra)")
+        }
+        let calls: [[String: Any]] = [
+            ["tool_calls": [["index": 0, "id": "call_fixture", "type": "function", "function": ["name": "lookup", "arguments": "{}"]]]],
+            ["function_call": ["name": "lookup", "arguments": "{}"]],
+        ]
+        for extra in calls {
+            await expectError(.incomplete) { try await adapter(stream(delta: extra)).rewrite(self.rewriteRequest(.openRouter)) }
+        }
     }
 
     func testOpenRouterRejectsMissingDoneLengthAndLateErrors() async throws {
@@ -613,7 +659,7 @@ private actor GenerationTestConnection: ChatGPTConnecting {
     func disconnect() throws { throw ConnectionError.notImplemented }
 }
 
-private actor GenerationTestKeys: OpenRouterKeyStore {
+private actor GenerationTestKeys: APIKeyStore {
     var key: ConnectionSecret?
     init(key: String? = "fixture-key") { self.key = key.map(ConnectionSecret.init) }
     func hasKey() -> Bool { key != nil }

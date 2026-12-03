@@ -128,7 +128,7 @@ private actor CatalogConnection: ChatGPTConnecting {
     func disconnect() { account = nil }
 }
 
-private actor CatalogKeys: OpenRouterKeyStore {
+private actor CatalogKeys: APIKeyStore {
     func hasKey() -> Bool { true }
     func loadKey() -> ConnectionSecret? { ConnectionSecret("fixture-key") }
     func saveKey(_ key: ConnectionSecret) {}

@@ -74,6 +74,23 @@ extension RunRecord {
     }
 }
 
+extension RunFailureDiagnostic {
+    /// "HTTP 400 · model_not_found · sent gpt-5.6-terra · request req_1": the
+    /// identifiers behind a failed run's sentence, for telling causes apart
+    /// later. A local failure with no provider answer shows only its kind.
+    var summaryLine: String {
+        var parts: [String] = []
+        if kind != "providerFailure" { parts.append(kind) }
+        if let status { parts.append("HTTP \(status)") }
+        if let code { parts.append(code) }
+        if let parameter { parts.append("field \(parameter)") }
+        if let model { parts.append("sent \(model)") }
+        if modelListed == false { parts.append("not in the model list") }
+        if let requestID { parts.append("request \(requestID)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 private struct HistoryRow: View {
     let record: RunRecord
 
@@ -129,9 +146,16 @@ private struct RunDetail: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(Theme.Palette.error)
-                            Text(error)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(error)
+                                if let diagnostic = record.failure?.summaryLine, !diagnostic.isEmpty {
+                                    Text(diagnostic)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .font(.system(size: 12.5))
                     }

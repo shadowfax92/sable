@@ -55,4 +55,17 @@ final class HotkeyService {
             }
         }
     }
+
+    /// Clears the stored shortcut of every mode in `before` that `after` no
+    /// longer has. A stored shortcut keeps swallowing its key combination after
+    /// its mode is gone, so it is released with the mode. The coordinator calls
+    /// this only for a change that is final: a deletion that was saved, or a
+    /// new mode that a failed save took back. Releasing at the moment of the
+    /// edit would lose the shortcut of a mode whose deletion did not save.
+    func releaseShortcuts(ofModesIn before: [SableMode], missingFrom after: [SableMode]) {
+        let kept = Set(after.map(\.id))
+        for mode in before where !kept.contains(mode.id) {
+            KeyboardShortcuts.reset(.mode(mode.id))
+        }
+    }
 }

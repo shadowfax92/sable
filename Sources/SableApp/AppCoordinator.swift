@@ -10,48 +10,65 @@ import SableCore
 /// behind injected core seams. Nothing starts OAuth until the user asks.
 @MainActor
 final class AppCoordinator {
-    private enum Entry { case picker, mode(SableMode) }
-
-    private let settingsStore = SableSettingsStore()
+    /// The only path to the settings file. See `settings` and `saveSettings`.
+    private let persistence = SettingsPersistence()
     private let historyStore = RunHistoryStore()
     private let hotkeys = HotkeyService()
     private let mainWindow = MainWindowController()
     private let overlay = OverlayPanelController()
     private let selectionCapture = SelectionCapture()
     private let connection: any ChatGPTConnecting
-    private let keyStore: any OpenRouterKeyStore
+    /// One protected key store per key-based provider. Each store owns its own
+    /// file, so a provider is only ever handed its own key.
+    private let keyStores: [GenerationProvider: any APIKeyStore]
     private let catalog: DirectGenerationModelCatalog
     private let generation: any TextGenerating
-    private var settings = SableSettings.standard
+    /// The settings in effect: the last ones read from or written to disk.
+    /// Rewrites, hotkeys and startup checks read these, never the window's
+    /// editable copy, which can hold a change that has not been saved yet or
+    /// that failed to save. What runs is always what the file holds.
+    private var settings: SableSettings { persistence.saved }
     private var records: [RunRecord] = []
+    /// The current interaction's mode, as resolved from the saved settings by
+    /// `begin`, `switchMode` or `runActive`. It is presentation state for the
+    /// overlay. A request never trusts it: `runActive` resolves its id again.
     private var activeMode: SableMode?
-    private var entry: Entry = .picker
+    private var entry: RewriteEntry = .picker
     private var selectedText = ""
     private var usesPill = false
     private var retryInput: String?
     private var lastInput = ""
-    private var runProvider: GenerationProvider?
+    /// Routing of the run in flight or just failed. A failure names its model
+    /// and opens the tab that stores it from this, so it is kept until the next
+    /// interaction begins rather than cleared when the run ends.
+    private var runRoute: RunRoute?
     private var allowsStartupWindow = true
     private var connectionTask: Task<Void, Never>?
-    private var keyTask: Task<Void, Never>?
+    /// Key writes are serialized per provider; see `saveAPIKey`.
+    private var keyTasks: [GenerationProvider: Task<Void, Never>] = [:]
     private var startupTask: Task<Void, Never>?
     private var statusTask: Task<Void, Never>?
     private var catalogTasks: [GenerationProvider: Task<Void, Never>] = [:]
     private var catalogRevisions: [GenerationProvider: UUID] = [:]
     private var connectionRevision = UUID()
-    private var keyRevision = UUID()
+    private var keyRevisions: [GenerationProvider: UUID] = [:]
     private var providerChoiceRevision = UUID()
     private var settingsSubscription: AnyCancellable?
 
     init(connection: any ChatGPTConnecting = ChatGPTConnection(),
-         keyStore: any OpenRouterKeyStore = FileOpenRouterKeyStore()) {
+         openRouterKeyStore: any APIKeyStore = FileAPIKeyStore(file: \.openRouterKey),
+         openCodeKeyStore: any APIKeyStore = FileAPIKeyStore(file: \.openCodeKey)) {
         self.connection = connection
-        self.keyStore = keyStore
-        let sharedCatalog = DirectGenerationModelCatalog(connection: connection, keyStore: keyStore)
+        keyStores = [.openRouter: openRouterKeyStore, .openCode: openCodeKeyStore]
+        // Settings and every adapter share one catalog, so a list loaded for a
+        // picker is the same one a rewrite resolves or explains a failure from.
+        let sharedCatalog = DirectGenerationModelCatalog(connection: connection, keyStore: openRouterKeyStore,
+                                                         openCodeKeyStore: openCodeKeyStore)
         catalog = sharedCatalog
         generation = GenerationService(
             chatGPT: ChatGPTGenerationAdapter(connection: connection, catalog: sharedCatalog),
-            openRouter: OpenRouterGenerationAdapter(keyStore: keyStore, catalog: sharedCatalog)
+            openRouter: OpenRouterGenerationAdapter(keyStore: openRouterKeyStore, catalog: sharedCatalog),
+            openCode: OpenCodeGenerationAdapter(keyStore: openCodeKeyStore, catalog: sharedCatalog)
         )
     }
 
@@ -93,20 +110,25 @@ final class AppCoordinator {
 
     func start() {
         try? RunTempDirectory.deleteStaleRuns()
-        let hasSettings = FileManager.default.fileExists(atPath: settingsStore.settingsURL.path)
-        settings = (try? settingsStore.load()) ?? .standard
-        // Only genuinely new installs default to the now-concrete direct path.
-        // Existing files retain their provider, custom modes, IDs and CLI values.
-        if !hasSettings {
-            settings.generation = GenerationSelection(provider: .chatGPT)
-            // load() seeds stable mode IDs on disk using the compatibility
-            // default. Persist this deliberate first-install provider choice too.
-            try? settingsStore.save(settings)
-        }
+        let hasSettings = FileManager.default.fileExists(atPath: persistence.settingsURL.path)
+        // A file this build cannot read is copied aside before the defaults that
+        // stand in for it can be autosaved over it.
+        let loaded = persistence.load()
         records = (try? historyStore.load()) ?? []
         let model = mainWindow.model
         model.applyLoadedSettings(settings)
-        model.settingsURL = settingsStore.settingsURL
+        model.settingsURL = persistence.settingsURL
+        model.startedOnUnreadableSettings = loaded.isFallback
+        model.settingsNotice = persistence.unreadableFileNotice
+        // Only genuinely new installs default to the now-concrete direct path.
+        // Existing files retain their provider, custom modes, IDs and CLI values.
+        if !hasSettings {
+            var firstRun = settings
+            firstRun.generation = GenerationSelection(provider: .chatGPT)
+            // load() seeds stable mode IDs on disk using the compatibility
+            // default. Persist this deliberate first-install provider choice too.
+            if saveSettings(firstRun) { model.applyLoadedSettings(firstRun) }
+        }
         model.setRecords(records)
         model.onSaveSettings = { [weak self] in self?.saveSettings($0) }
         model.onClearHistory = { [weak self] in self?.clearHistory() }
@@ -118,8 +140,8 @@ final class AppCoordinator {
         model.onCancelChatGPTSignIn = { [weak self] in self?.cancelChatGPTSignIn() }
         model.onDisconnectChatGPT = { [weak self] in self?.disconnectChatGPT() }
         model.onRefreshModels = { [weak self] in self?.refreshModels($0) }
-        model.onSaveOpenRouterKey = { [weak self] in self?.saveOpenRouterKey($0) }
-        model.onRemoveOpenRouterKey = { [weak self] in self?.saveOpenRouterKey(nil) }
+        model.onSaveAPIKey = { [weak self] provider, key in self?.saveAPIKey(key, for: provider) }
+        model.onRemoveAPIKey = { [weak self] provider in self?.saveAPIKey(nil, for: provider) }
         // Observe provider intent immediately, before the UI's debounced disk
         // save. A sign-in completion must not overwrite a newer provider choice.
         settingsSubscription = model.$settings.map(\.generation).removeDuplicates().dropFirst()
@@ -163,21 +185,34 @@ final class AppCoordinator {
         refreshPermissions()
         if settings.generation.provider == .legacyCLI { detectCodexModels() }
         let revision = connectionRevision
-        let initialKeyRevision = keyRevision
+        let initialKeyRevisions = keyRevisions
         startupTask = Task { [weak self] in
             guard let self else { return }
             let status = await connection.status()
             guard !Task.isCancelled else { return }
             if connectionRevision == revision { model.connectionStatus = status }
-            let hasKey = (try? await keyStore.hasKey()) ?? false
-            guard !Task.isCancelled else { return }
-            if keyRevision == initialKeyRevision { model.hasOpenRouterKey = hasKey }
+            for (provider, store) in keyStores {
+                // Only whether a key exists is read here, never the key.
+                let isSaved = (try? await store.hasKey()) ?? false
+                guard !Task.isCancelled else { return }
+                // A save or removal made meanwhile already published newer state.
+                if keyRevisions[provider] == initialKeyRevisions[provider] {
+                    model.apiKeys[provider, default: APIKeyState()].isSaved = isSaved
+                }
+            }
             // Routine startup stays quiet once setup is complete. No browser or
             // permission prompt is part of loading a saved connection.
-            let provider = model.settings.generation.provider
-            let connected = provider == .chatGPT ? status.planUsageEnabled && !status.needsReconnect
-                : provider == .openRouter ? hasKey : true
-            if allowsStartupWindow, !model.accessibilityOK || !connected {
+            let provider = settings.generation.provider
+            let connected: Bool
+            switch provider {
+            case .chatGPT: connected = status.planUsageEnabled && !status.needsReconnect
+            case .openRouter, .openCode: connected = model.apiKey(for: provider).isSaved
+            case .legacyCLI: connected = true
+            }
+            // Running on stand-in defaults is never quiet: the notice in
+            // Settings is the only thing telling the user their modes are not
+            // gone, only unread.
+            if allowsStartupWindow, !model.accessibilityOK || !connected || loaded.isFallback {
                 showMainWindow()
                 model.section = .settings
             }
@@ -190,7 +225,7 @@ final class AppCoordinator {
         statusTask?.cancel()
         connectionRevision = UUID()
         connectionTask?.cancel()
-        keyTask?.cancel()
+        for task in keyTasks.values { task.cancel() }
         for task in catalogTasks.values { task.cancel() }
     }
 
@@ -210,12 +245,30 @@ final class AppCoordinator {
     }
 
     private func triggerMode(id: UUID) {
-        guard let mode = mainWindow.model.settings.mode(withID: id) else { return }
-        begin(.mode(mode))
+        begin(.mode(id))
     }
 
-    private func begin(_ entry: Entry, retryInput: String? = nil) {
+    /// A rewrite reads the saved settings, and the window saves 0.4 s after the
+    /// last edit. Saving a pending edit before a rewrite starts means a hotkey
+    /// pressed right after a change runs on that change. If the edit cannot be
+    /// saved it is undone and the rewrite runs on the previous settings, with
+    /// the failure shown. Either way the rewrite uses what the file holds.
+    /// `begin` is the only caller: one flush per rewrite start.
+    private func savePendingSettingsEdits() {
+        let edited = mainWindow.model.settings
+        if edited != settings { saveSettings(edited) }
+    }
+
+    /// Starts every rewrite: the picker shortcut, a mode's shortcut and Try
+    /// again. The entry names a mode by id, and the mode is looked up here,
+    /// after pending edits are saved. That order is what makes Try again use a
+    /// provider or model the user changed after the run failed, instead of the
+    /// mode as it was when that run started.
+    private func begin(_ entry: RewriteEntry, retryInput: String? = nil) {
         allowsStartupWindow = false
+        savePendingSettingsEdits()
+        let target = entry.target(in: settings)
+        guard target != .deletedMode else { return stopForDeletedMode() }
         // Capture identity before dismissing the old panel or presenting Sable.
         let source = NativeInteractionDelivery.captureSource()
         interaction.cancel(restoreFocus: false, finalText: overlay.model.reviewSession?.state.text)
@@ -224,10 +277,10 @@ final class AppCoordinator {
         self.retryInput = retryInput
         lastInput = retryInput ?? ""
         usesPill = false
-        if case let .mode(mode) = entry { activeMode = mode }
+        if case let .mode(mode) = target { activeMode = mode }
         else { activeMode = nil }
         selectedText = ""
-        runProvider = nil
+        runRoute = nil
         guard ensureAccessibility() else {
             showMainWindow(); mainWindow.model.section = .settings
             return
@@ -239,13 +292,14 @@ final class AppCoordinator {
         switch event {
         case let .captured(id, text, _):
             selectedText = text
-            let current = mainWindow.model.settings
+            let current = settings
             switch entry {
             case .picker:
                 overlay.presentPicker(selectedText: text, modes: current.modes,
                                       initialModeID: current.defaultMode?.id, interactionID: id)
-            case let .mode(mode):
-                activeMode = mode
+            case .mode:
+                // Resolved from the saved settings by `begin`, moments ago.
+                guard let mode = activeMode else { return }
                 usesPill = !mode.requiresInput && current.resultHandling(for: mode) == .quickCopy
                 if !mode.requiresInput && text.isEmpty {
                     overlay.showNotice(.message(title: "No text selected", detail: "Select text, then try again."), interactionID: id)
@@ -269,8 +323,8 @@ final class AppCoordinator {
             else { overlay.showNotice(.copied, interactionID: id) }
             updateStatus(notice ?? "Copied")
         case let .failed(id, error):
-            if runProvider == .chatGPT { refreshConnectionStatus() }
-            guard let failure = OverlayFailure.classify(error, provider: runProvider) else { return }
+            if runRoute?.provider == .chatGPT { refreshConnectionStatus() }
+            guard let failure = OverlayFailure.classify(error, route: runRoute) else { return }
             if usesPill || overlay.currentInteractionID != id { overlay.showNotice(.failure(failure), interactionID: id) }
             else { overlay.showFailure(failure, interactionID: id) }
             updateStatus("Failed")
@@ -279,21 +333,30 @@ final class AppCoordinator {
 
     private func switchMode(to id: UUID) {
         guard overlay.model.phase == .picking || overlay.model.phase == .input,
-              let mode = mainWindow.model.settings.mode(withID: id) else { return }
+              let mode = settings.mode(withID: id) else { return }
         activeMode = mode
-        overlay.model.configure(mode: mode, selectedText: selectedText, modes: mainWindow.model.settings.modes)
+        overlay.model.configure(mode: mode, selectedText: selectedText, modes: settings.modes)
         if !mode.requiresInput { runActive(input: "") }
     }
 
+    /// Sends the request. The overlay can wait on an instruction for as long
+    /// as the user likes, and the mode can be edited or deleted meanwhile, so
+    /// the mode is resolved by id against the saved settings once more here.
+    /// This is the one place a request starts, which makes "a rewrite uses the
+    /// mode as saved" hold for the hotkey, the picker and Try again alike.
     private func runActive(input: String) {
-        guard let id = interaction.interactionID, let mode = activeMode else { return }
+        guard let id = interaction.interactionID, let active = activeMode else { return }
+        guard case let .mode(mode) = RewriteEntry.mode(active.id).target(in: settings) else {
+            return stopForDeletedMode()
+        }
+        activeMode = mode
         guard mode.requiresInput || !selectedText.isEmpty else {
             overlay.showNotice(.message(title: "No text selected", detail: "Select text, then try again."), interactionID: id)
             return
         }
         lastInput = input
-        runProvider = mainWindow.model.settings.generationSelection(for: mode).provider
-        interaction.run(id: id, mode: mode, settings: mainWindow.model.settings, input: input)
+        runRoute = RunRoute(mode: mode, settings: settings)
+        interaction.run(id: id, mode: mode, settings: settings, input: input)
     }
 
     private func cancelActive() {
@@ -302,16 +365,36 @@ final class AppCoordinator {
         updateStatus("Idle")
     }
 
+    /// The mode a rewrite was about to use has been deleted. Ends whatever is
+    /// open and says so. No request is sent. The notice is shown after the
+    /// cancel and belongs to no interaction, so closing that interaction does
+    /// not take the notice down with it.
+    private func stopForDeletedMode() {
+        cancelActive()
+        overlay.showNotice(.message(title: "That mode was deleted", detail: "Nothing was sent."), interactionID: nil)
+    }
+
     private func handleFailureAction(_ action: OverlayFailure.Action, id: UUID) {
         guard interaction.interactionID == id else { return }
         switch action {
         case .retry:
-            if let activeMode { begin(.mode(activeMode), retryInput: lastInput) }
+            // By id, with the failed run's input. `begin` looks the mode up
+            // again, so the retry runs it as saved now.
+            if let activeMode { begin(.mode(activeMode.id), retryInput: lastInput) }
             else { begin(entry) }
         case .openSettings:
             interaction.cancel(restoreFocus: false)
             showMainWindow()
             mainWindow.model.section = .settings
+        case .chooseModel:
+            // A mode that stores its own model ignores the app-wide one, so
+            // Settings would be the wrong tab for it. Read the route before
+            // anything can start a new interaction and reset it.
+            let overridingMode = runRoute?.overridingModeID
+            interaction.cancel(restoreFocus: false)
+            showMainWindow()
+            if let overridingMode { mainWindow.model.revealModel(ofMode: overridingMode) }
+            else { mainWindow.model.section = .settings }
         case .manageUsage:
             interaction.cancel(restoreFocus: false)
             if let url = URL(string: "https://chatgpt.com/settings/usage") { NSWorkspace.shared.open(url) }
@@ -371,8 +454,10 @@ final class AppCoordinator {
                                                      providerChoiceUnchanged: providerChoiceRevision == choice)
                     if selection != updated.generation {
                         updated.generation = selection
-                        mainWindow.model.applyLoadedSettings(updated)
-                        saveSettings(updated)
+                        // The window shows ChatGPT only once the file holds
+                        // it. A failed save leaves the previous provider in
+                        // effect and on screen, with the reason.
+                        if saveSettings(updated) { mainWindow.model.applyLoadedSettings(updated) }
                     }
                     if !UserDefaults.standard.bool(forKey: "sable.didShowChatGPTWelcome") {
                         mainWindow.model.showsChatGPTWelcome = true
@@ -436,28 +521,35 @@ final class AppCoordinator {
         }
     }
 
-    private func saveOpenRouterKey(_ secret: ConnectionSecret?) {
-        let predecessor = keyTask
+    /// Saves (or, with nil, removes) one key-based provider's API key. The
+    /// secret goes from the entry field straight to that provider's protected
+    /// store and is never published back; the window model only learns whether
+    /// a key exists.
+    private func saveAPIKey(_ secret: ConnectionSecret?, for provider: GenerationProvider) {
+        guard let store = keyStores[provider] else { return }
+        let predecessor = keyTasks[provider]
         let revision = UUID()
-        keyRevision = revision
-        invalidateCatalog(.openRouter)
-        mainWindow.model.openRouterKeyIssue = nil
+        keyRevisions[provider] = revision
+        // A different key can see a different model list.
+        invalidateCatalog(provider)
+        mainWindow.model.apiKeys[provider, default: APIKeyState()].issue = nil
         // Serialize writes instead of canceling an actor write after it began.
         // The latest action always wins on disk, and only it publishes UI state.
-        keyTask = Task { [weak self] in
+        keyTasks[provider] = Task { [weak self] in
             await predecessor?.value
-            guard let self, keyRevision == revision, !Task.isCancelled else { return }
+            guard let self, keyRevisions[provider] == revision, !Task.isCancelled else { return }
             do {
-                if let secret { try await keyStore.saveKey(secret) }
-                else { try await keyStore.removeKey() }
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                let hasKey = try await keyStore.hasKey()
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                mainWindow.model.hasOpenRouterKey = hasKey
-                await catalog.invalidate(provider: .openRouter)
+                if let secret { try await store.saveKey(secret) }
+                else { try await store.removeKey() }
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                let isSaved = try await store.hasKey()
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                mainWindow.model.apiKeys[provider, default: APIKeyState()].isSaved = isSaved
+                await catalog.invalidate(provider: provider)
             } catch {
-                guard keyRevision == revision, !Task.isCancelled else { return }
-                mainWindow.model.openRouterKeyIssue = "Could not update the protected OpenRouter key. Check ~/.config/sable permissions and try again."
+                guard keyRevisions[provider] == revision, !Task.isCancelled else { return }
+                mainWindow.model.apiKeys[provider, default: APIKeyState()].issue =
+                    "Could not update the protected \(provider.displayName) key. Check ~/.config/sable permissions and try again."
             }
         }
     }
@@ -513,12 +605,39 @@ final class AppCoordinator {
         else { updateStatus("Could not write the clipboard. The output is still in History.") }
     }
 
-    private func saveSettings(_ newSettings: SableSettings) {
-        let codexChanged = newSettings.runtimePaths.codexPath != settings.runtimePaths.codexPath
-        settings = newSettings
-        try? settingsStore.save(newSettings)
+    /// Every settings write the app makes once it has loaded goes through
+    /// here: the window's autosave, the provider adopted after a ChatGPT
+    /// sign-in, and the first-install default.
+    ///
+    /// New settings take effect only after the write succeeds. On failure the
+    /// previous settings stay in effect, mode shortcuts stay as they were, the
+    /// window is put back to what the file holds, and the reason is shown on
+    /// every tab.
+    /// Without the last two steps the window would show a provider the file
+    /// never received, and lose it without a word at the next launch.
+    @discardableResult
+    private func saveSettings(_ newSettings: SableSettings) -> Bool {
+        let previous = settings
+        // A save attempt can change what became of a file that was unreadable
+        // at launch (kept, moved away, repaired), so its notice is refreshed
+        // whichever way the attempt ends.
+        defer { mainWindow.model.settingsNotice = persistence.unreadableFileNotice }
+        do {
+            try persistence.save(newSettings)
+        } catch {
+            // A mode added by the change that just failed is taken back with it.
+            hotkeys.releaseShortcuts(ofModesIn: newSettings.modes, missingFrom: previous.modes)
+            mainWindow.model.settingsSaveFailed(revertingTo: previous, issue: error.localizedDescription)
+            return false
+        }
+        mainWindow.model.settingsSaveIssue = nil
         hotkeys.syncModeHotkeys(newSettings.modes)
-        if codexChanged, newSettings.generation.provider == .legacyCLI { detectCodexModels() }
+        hotkeys.releaseShortcuts(ofModesIn: previous.modes, missingFrom: newSettings.modes)
+        if newSettings.runtimePaths.codexPath != previous.runtimePaths.codexPath,
+           newSettings.generation.provider == .legacyCLI {
+            detectCodexModels()
+        }
+        return true
     }
 
     private func detectCodexModels() {

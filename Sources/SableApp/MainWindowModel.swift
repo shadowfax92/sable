@@ -72,17 +72,26 @@ enum ModelCatalogState: Equatable {
     case failed(String)
 }
 
+/// Nonsecret state of one key-based provider's protected API key (OpenRouter,
+/// OpenCode). The key itself is never loaded into the UI.
+struct APIKeyState: Equatable {
+    /// Whether the provider's protected key file exists.
+    var isSaved = false
+    /// Nonsecret message from the last failed save or removal.
+    var issue: String?
+}
+
 /// Observable backing store for the SwiftUI window. `settings` is the live,
 /// editable source of truth — edits anywhere in the UI mutate it and are
 /// auto-saved (debounced) through `onSaveSettings`. `AppCoordinator` owns the
 /// action callbacks and pushes records / permission state in.
 ///
-/// Connection, catalog and OpenRouter-key state follow the same push model.
-/// Views call the action helpers at the bottom of this type, which fire the
+/// Connection, catalog and API-key state follow the same push model. Views
+/// call the action helpers at the bottom of this type, which fire the
 /// synchronous `on…` callbacks. The coordinator runs the async work and
 /// publishes nonsecret results back on the main actor. Secrets never live here:
-/// a new OpenRouter key exists only in the entry view's local state until
-/// `submitOpenRouterKey` hands it to `onSaveOpenRouterKey`.
+/// a new API key exists only in the entry view's local state until
+/// `submitAPIKey` hands it to `onSaveAPIKey`.
 @MainActor
 final class MainWindowModel: ObservableObject {
     @Published var section: NavSection = .modes
@@ -104,16 +113,33 @@ final class MainWindowModel: ObservableObject {
     @Published var connectionIssue: ConnectionIssue?
     /// Per-provider model catalogs. Read through `modelCatalog(for:)`.
     @Published var modelCatalogs: [GenerationProvider: ModelCatalogState] = [:]
-    /// Whether a protected OpenRouter key file exists. The key itself is never
-    /// loaded into the UI.
-    @Published var hasOpenRouterKey = false
-    /// Nonsecret message from the last failed key save or removal.
-    @Published var openRouterKeyIssue: String?
+    /// Per-provider API key state. Read through `apiKey(for:)`.
+    @Published var apiKeys: [GenerationProvider: APIKeyState] = [:]
+    /// Set when the app started on defaults because the settings file could
+    /// not be read. Shown at the top of Settings so that state is never
+    /// mistaken for the user's own configuration. It says what has become of
+    /// that file, so the coordinator refreshes it after every save attempt.
+    @Published var settingsNotice: String?
+    /// True for the whole session after such a launch. The OpenCode
+    /// confirmation reads it: the copy it would otherwise promise is of a
+    /// readable settings file, and this session may not have one.
+    @Published var startedOnUnreadableSettings = false
+    /// Why the last settings save failed, or nil once a save has succeeded.
+    /// The failed change is already undone on screen (`settingsSaveFailed`), so
+    /// this is the only trace of it: a banner on every tab and the full text in
+    /// Settings.
+    @Published var settingsSaveIssue: String?
     /// Raised by the coordinator after the first sign-in that enables ChatGPT plan
     /// usage. The window shows the "You're using your ChatGPT plan" sheet while
     /// it's true, and its "Got it" button clears it. The coordinator owns the
     /// persisted once-ever flag; the view keeps no record of its own.
     @Published var showsChatGPTWelcome = false
+    /// A one-shot request to show one mode's own provider and model, raised by
+    /// a failure's "Choose model" when that mode overrides the app-wide choice.
+    /// `ModesPane` selects the mode and clears the request. The mode's editor
+    /// then shows the override because it opens "Provider & model" expanded for
+    /// any mode that has one.
+    @Published var modeModelReveal: UUID?
 
     /// Model options to show for a harness: live Codex list when present, else the
     /// static catalog. Always includes the mode's current model so the picker
@@ -142,10 +168,10 @@ final class MainWindowModel: ObservableObject {
     var onDisconnectChatGPT: (() -> Void)?
     /// Reloads one direct provider's catalog after invalidating its cache.
     var onRefreshModels: ((GenerationProvider) -> Void)?
-    /// Hands a newly entered key to protected storage. The view clears its local
-    /// field immediately; success shows up as `hasOpenRouterKey`.
-    var onSaveOpenRouterKey: ((ConnectionSecret) -> Void)?
-    var onRemoveOpenRouterKey: (() -> Void)?
+    /// Hands a newly entered key to that provider's protected storage. The view
+    /// clears its local field immediately; success shows up in `apiKeys`.
+    var onSaveAPIKey: ((GenerationProvider, ConnectionSecret) -> Void)?
+    var onRemoveAPIKey: ((GenerationProvider) -> Void)?
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -166,8 +192,21 @@ final class MainWindowModel: ObservableObject {
             .store(in: &cancellables)
     }
 
+    /// Where the settings file is copied before OpenCode is first written to
+    /// it, or nil when this session cannot promise that copy. The store copies
+    /// only a file it can read. After a launch on an unreadable file there may
+    /// be none, and that file has its own `settings.unreadable-…` copy.
+    var preOpenCodeCopyURL: URL? {
+        guard !startedOnUnreadableSettings, let settingsURL else { return nil }
+        return SableSettingsStore(url: settingsURL).preOpenCodeCopyURL
+    }
+
     func modelCatalog(for provider: GenerationProvider) -> ModelCatalogState {
         modelCatalogs[provider] ?? .idle
+    }
+
+    func apiKey(for provider: GenerationProvider) -> APIKeyState {
+        apiKeys[provider] ?? APIKeyState()
     }
 
     var selectedRecord: RunRecord? {
@@ -193,6 +232,19 @@ final class MainWindowModel: ObservableObject {
         cancellables.removeAll()
         self.settings = settings
         attachAutoSave()
+    }
+
+    /// A save failed. Puts the editable settings back to `saved`, the last ones
+    /// the file holds, so the window never shows a provider, model or mode edit
+    /// that is not in effect. Applying them does not trigger another save.
+    func settingsSaveFailed(revertingTo saved: SableSettings, issue: String) {
+        applyLoadedSettings(saved)
+        settingsSaveIssue = issue
+    }
+
+    func revealModel(ofMode id: UUID) {
+        section = .modes
+        modeModelReveal = id
     }
 
     func copySelectedOutput() {
@@ -233,21 +285,22 @@ final class MainWindowModel: ObservableObject {
         onDisconnectChatGPT?()
     }
 
-    /// Hands a newly typed OpenRouter key to protected storage. Returns false,
-    /// and does nothing, when the trimmed draft is empty. The caller owns the
-    /// draft and must clear it after a true return; the key is never stored here.
+    /// Hands a newly typed API key to `provider`'s protected storage. Returns
+    /// false, and does nothing, when the trimmed draft is empty. The caller owns
+    /// the draft and must clear it after a true return; the key is never stored
+    /// here.
     @discardableResult
-    func submitOpenRouterKey(_ draft: String) -> Bool {
+    func submitAPIKey(_ draft: String, for provider: GenerationProvider) -> Bool {
         let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return false }
-        openRouterKeyIssue = nil
-        onSaveOpenRouterKey?(ConnectionSecret(key))
+        apiKeys[provider, default: APIKeyState()].issue = nil
+        onSaveAPIKey?(provider, ConnectionSecret(key))
         return true
     }
 
-    func removeOpenRouterKey() {
-        openRouterKeyIssue = nil
-        onRemoveOpenRouterKey?()
+    func removeAPIKey(for provider: GenerationProvider) {
+        apiKeys[provider, default: APIKeyState()].issue = nil
+        onRemoveAPIKey?(provider)
     }
 
     /// Asks for a catalog the window hasn't loaded yet. Explicit refreshes call

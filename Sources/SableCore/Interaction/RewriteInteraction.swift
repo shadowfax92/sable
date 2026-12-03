@@ -183,6 +183,9 @@ public final class RewriteInteraction {
                 current.record?.status = .failed
                 current.record?.completedAt = Date()
                 current.record?.errorMessage = error.localizedDescription
+                // The overlay shows status, code and request ID once. History
+                // is the only place they survive for a later diagnosis.
+                current.record?.failure = RunFailureDiagnostic(error)
                 cleanup(current)
                 publishRecord(current)
                 onEvent(.failed(id, error))

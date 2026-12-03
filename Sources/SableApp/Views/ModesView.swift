@@ -16,6 +16,10 @@ struct ModesPane: View {
     @EnvironmentObject private var model: MainWindowModel
     @State private var selectedID: UUID?
     @State private var pendingDeletion: SableMode?
+    /// Bumped by each reveal request and made part of the editor's identity, so
+    /// the editor is rebuilt and opens "Provider & model" expanded even when
+    /// that mode was already selected with the section collapsed by hand.
+    @State private var revealCount = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -55,7 +59,7 @@ struct ModesPane: View {
             Group {
                 if let id = selectedID, let mode = binding(for: id) {
                     ModeDetail(mode: mode)
-                        .id(id)
+                        .id([id.uuidString, String(revealCount)])
                 } else {
                     Text("Select a mode")
                         .foregroundStyle(.secondary)
@@ -66,7 +70,10 @@ struct ModesPane: View {
         }
         .onAppear {
             if selectedID == nil { selectedID = model.settings.defaultMode?.id }
+            revealRequestedMode()
         }
+        // The request can arrive while this tab is already showing.
+        .onChange(of: model.modeModelReveal) { _ in revealRequestedMode() }
         .confirmationDialog(
             "Delete “\(pendingDeletion?.name ?? "")”?",
             isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }),
@@ -91,6 +98,16 @@ struct ModesPane: View {
         )
     }
 
+    /// Consumes `MainWindowModel.modeModelReveal`: selects that mode so its
+    /// editor, and with it the override that a failure pointed at, is on screen.
+    private func revealRequestedMode() {
+        guard let id = model.modeModelReveal else { return }
+        model.modeModelReveal = nil
+        guard model.settings.mode(withID: id) != nil else { return }
+        selectedID = id
+        revealCount += 1
+    }
+
     private func addMode() {
         let mode = SableMode(name: "New Mode", symbol: "wand.and.stars", instruction: "", requiresInput: false)
         model.settings.modes.append(mode)
@@ -104,9 +121,9 @@ struct ModesPane: View {
         if model.settings.defaultModeID == id {
             model.settings.defaultModeID = model.settings.modes.first?.id
         }
-        // A registered global shortcut keeps swallowing its key combo even after
-        // the mode is gone, so release it with the mode.
-        KeyboardShortcuts.reset(.mode(id))
+        // The mode's shortcut is released by the coordinator once this deletion
+        // is saved (`HotkeyService.releaseShortcuts`), not here: a save that
+        // fails brings the mode back, and it must still have its shortcut.
         let neighbor = min(index, model.settings.modes.count - 1)
         selectedID = model.settings.modes[neighbor].id
     }
@@ -134,14 +151,23 @@ private struct ModeRow: View {
     }
 }
 
-/// Editor for one mode. Provider and model overrides sit behind a collapsed
-/// disclosure because most modes inherit Settings. The legacy harness/model
-/// pickers appear only when the mode actually resolves to the CLI, and direct
-/// providers read `mode.generation.model`, never the CLI alias in `mode.model`.
+/// Editor for one mode. Provider and model overrides sit behind a disclosure
+/// that starts collapsed for a mode that inherits Settings, which most do, and
+/// expanded for a mode with its own selection. An override changes which model
+/// every run of the mode uses, so it must not be something the user has to go
+/// looking for. The legacy harness/model pickers appear only when the mode
+/// actually resolves to the CLI, and direct providers read
+/// `mode.generation.model`, never the CLI alias in `mode.model`.
 private struct ModeDetail: View {
     @EnvironmentObject private var model: MainWindowModel
     @Binding var mode: SableMode
-    @State private var showsProvider = false
+    @State private var showsProvider: Bool
+    @State private var confirmsOpenCode = false
+
+    init(mode: Binding<SableMode>) {
+        _mode = mode
+        _showsProvider = State(initialValue: mode.wrappedValue.generation != nil)
+    }
 
     var body: some View {
         Form {
@@ -206,7 +232,15 @@ private struct ModeDetail: View {
 
         Picker("Provider", selection: Binding(
             get: { ModeProviderChoice(mode) },
-            set: { $0.apply(to: &mode) }
+            set: { choice in
+                // The first use of OpenCode is confirmed; see `OpenCodeDisclosure`.
+                if case .provider(let provider) = choice,
+                   OpenCodeDisclosure.isNeeded(choosing: provider, in: model.settings) {
+                    confirmsOpenCode = true
+                } else {
+                    choice.apply(to: &mode)
+                }
+            }
         )) {
             Text("Use default (\(model.settings.generation.provider.settingsTitle))")
                 .tag(ModeProviderChoice.inherit)
@@ -214,6 +248,9 @@ private struct ModeDetail: View {
             ForEach(GenerationProvider.settingsOrder, id: \.self) { provider in
                 Text(provider.settingsTitle).tag(ModeProviderChoice.provider(provider))
             }
+        }
+        .openCodeDisclosure(isPresented: $confirmsOpenCode) {
+            ModeProviderChoice.provider(.openCode).apply(to: &mode)
         }
 
         switch effective.provider {
@@ -227,12 +264,14 @@ private struct ModeDetail: View {
                     model: $mode.model
                 )
             }
-        case .chatGPT, .openRouter:
+        case .chatGPT, .openRouter, .openCode:
             if mode.generation == nil {
                 Text("Uses the model chosen in Settings.")
                     .foregroundStyle(.secondary)
             } else if effective.provider == .chatGPT {
                 ChatGPTModelPicker(selection: overrideModel, defaultTitle: "Account default")
+            } else if effective.provider == .openCode {
+                OpenCodeModelPicker(selection: overrideModel)
             } else {
                 OpenRouterModelField(selection: overrideModel)
             }
