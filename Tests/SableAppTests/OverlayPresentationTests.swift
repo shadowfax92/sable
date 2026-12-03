@@ -107,6 +107,22 @@ final class OverlayFailureTests: XCTestCase {
         XCTAssertEqual(OverlayFailure.classify(SableError.noSelectedText)?.primaryAction, .close)
         XCTAssertNil(OverlayFailure.classify(CancellationError()))
     }
+
+    /// A model the local list lacks, an account with no listed models, and the
+    /// provider rejecting an unrelated request option are three different
+    /// problems with three different recoveries.
+    func testUnrelatedModelAndRequestFailuresDoNotShareOneTitle() throws {
+        let causes: [Error] = [
+            GenerationError.modelUnavailable,
+            GenerationError.noModels,
+            GenerationError.providerFailure(GenerationFailure(
+                provider: .chatGPT, status: 400,
+                payload: ["error": ["code": "subscription_sharing_unsupported_capability", "param": "instructions"]],
+                requestID: "req_fixture")),
+        ]
+        let titles = try causes.map { try XCTUnwrap(OverlayFailure.classify($0, provider: .chatGPT)).title }
+        XCTAssertEqual(Set(titles).count, 3, "Each cause needs its own title: \(titles)")
+    }
 }
 
 @MainActor
