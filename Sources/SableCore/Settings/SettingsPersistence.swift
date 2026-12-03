@@ -10,16 +10,18 @@ import Foundation
 /// back to `saved` and shows the failure.
 ///
 /// It also guards a settings file this build could not read. The app runs on
-/// defaults for that session, and the first save would replace the file. So a
-/// save goes through only once the file has been copied aside or moved away.
-/// If the user repairs it instead, it is left exactly as repaired until a
-/// restart loads it (`UnreadableFile`).
+/// defaults for that session, and its first save replaces the file. Until that
+/// first write every save looks at the file again: it goes through only if the
+/// file is still the unreadable one and has been copied aside, or has been
+/// moved away. If the user repaired it instead, it is left exactly as repaired
+/// until a restart loads it (`UnreadableFile`).
 public final class SettingsPersistence {
     /// What became of a settings file this build could not read at launch. It
     /// decides whether a save may write, and it is what the Settings notice
     /// describes (`unreadableFileNotice`).
     public enum UnreadableFile: Equatable, Sendable {
-        /// Copied to `copy`. Saves may replace the original.
+        /// Copied to `copy`. A save may replace the original, as long as the
+        /// file is still that unreadable one when the save looks.
         case preserved(copy: URL)
         /// Still on disk and unreadable, with no copy. Every save is refused.
         case unprotected
@@ -64,10 +66,17 @@ public final class SettingsPersistence {
     private let store: SableSettingsStore
     /// The settings in effect: the last ones read from or written to disk.
     public private(set) var saved: SableSettings = .standard
-    /// Nil when launch read a normal settings file. Otherwise the current
-    /// state of the file that could not be read, re-examined by every save
-    /// that is still held back.
+    /// Nil when launch read a normal settings file. Otherwise what the last
+    /// look found of the file that could not be read.
     public private(set) var unreadableFile: UnreadableFile?
+    /// True from a launch on an unreadable file until this session first
+    /// writes the settings file. Until then the file on disk is not this
+    /// session's, so every save examines it again, whatever the last look
+    /// found. A copy made at launch does not end this: the user can still
+    /// repair the file before the first save, and that copy holds the earlier
+    /// unreadable bytes, not the repair. After the first write the file is the
+    /// session's own and saves are ordinary.
+    private var fileAwaitsFirstWrite = false
 
     public init(store: SableSettingsStore = SableSettingsStore()) {
         self.store = store
@@ -81,6 +90,7 @@ public final class SettingsPersistence {
         let loaded = store.loadPreservingUnreadableFile()
         saved = loaded.settings
         unreadableFile = loaded.isFallback ? (loaded.preservedCopy.map { .preserved(copy: $0) } ?? .unprotected) : nil
+        fileAwaitsFirstWrite = loaded.isFallback
         return loaded
     }
 
@@ -109,7 +119,7 @@ public final class SettingsPersistence {
     /// Writes `settings` and adopts them as `saved`. Throws `SaveFailure`
     /// without changing `saved` when anything on the way fails.
     public func save(_ settings: SableSettings) throws {
-        if unreadableFile == .unprotected || unreadableFile == .repaired {
+        if fileAwaitsFirstWrite {
             try releaseUnreadableFileGuard()
         }
         do {
@@ -120,25 +130,32 @@ public final class SettingsPersistence {
             throw SaveFailure.notWritten(file: store.settingsURL, reason: error.localizedDescription)
         }
         saved = settings
+        fileAwaitsFirstWrite = false
     }
 
-    /// Decides whether a held-back save may go ahead, from what is on disk
-    /// now. Every such save, automatic or not, would otherwise replace the only
-    /// place the user's modes may still exist. Returns when writing is safe and
-    /// throws when it is not, leaving the file untouched.
+    /// Decides whether a save may replace a file this session has not written
+    /// yet, from what is on disk now. Every such save, automatic or not, could
+    /// otherwise replace the only place the user's modes still exist. Returns
+    /// when writing is safe and throws when it is not, leaving the file
+    /// untouched.
     private func releaseUnreadableFileGuard() throws {
         switch store.fileState() {
         case .missing:
-            // Moving the file away is the user saying it can be replaced.
+            // Moving the file away is the user saying it can be replaced. A
+            // copy made earlier is still where the notice says it is.
+            if case .preserved = unreadableFile { return }
             unreadableFile = .movedAway
         case .readable:
-            // The user repaired it. A copy would succeed now, but writing
-            // this session's defaults over the repair is what must not
-            // happen: the file stays byte for byte as repaired.
+            // The user repaired it. Writing this session's defaults over the
+            // repair is what must not happen, and an earlier copy does not
+            // make it safe: that copy holds the unreadable bytes. The file
+            // stays byte for byte as repaired.
             unreadableFile = .repaired
             throw SaveFailure.repairedFileAwaitsRestart(file: store.settingsURL)
         case .unreadable:
-            // Try again to keep it; the cause may have been temporary.
+            // Keep what is about to be replaced. After a copy at launch this
+            // finds that copy already made; after a failed one it tries again,
+            // because the cause may have been temporary.
             do {
                 guard let copy = try store.preserveUnreadableFile() else {
                     unreadableFile = .movedAway

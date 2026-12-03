@@ -142,6 +142,9 @@ public final class SableSettingsStore {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let copy = url.deletingLastPathComponent()
             .appendingPathComponent("settings.unreadable-\(formatter.string(from: modified)).json", isDirectory: false)
+        // Asked again about a file it already copied, there is nothing to
+        // write, and so nothing that can fail.
+        if (try? Data(contentsOf: copy)) == data { return copy }
         try data.write(to: copy, options: .atomic)
         return copy
     }

@@ -171,8 +171,9 @@ Preferences live in `~/.config/sable/settings.json`; credentials never live ther
 If Sable cannot read that file, it starts with defaults, says so in Settings and
 first keeps the file as `settings.unreadable-<date>.json` beside it. If it cannot
 keep that copy, it saves nothing over the file until the copy succeeds or you
-move the file aside. If you repair the file instead, Sable leaves it exactly as
-you repaired it and saves nothing until you restart Sable, which loads it.
+move the file aside. A file you repair before Sable has saved over it is left
+exactly as you repaired it: Sable saves nothing until you restart it, and the
+restart loads the file.
 A change that cannot be saved is undone on screen, and Sable says why; the
 settings in the file stay in effect.
 New installs select ChatGPT; existing installs keep their provider until an
