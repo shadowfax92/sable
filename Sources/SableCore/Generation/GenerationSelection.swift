@@ -6,7 +6,7 @@ import Foundation
 /// Persisted by raw value in settings and history, so a case must never be
 /// renamed. A build that does not know a stored provider cannot decode the
 /// settings file at all; `SableSettingsStore.loadPreservingUnreadableFile`
-/// keeps that file from being overwritten.
+/// keeps a copy of that file before defaults can be saved over it.
 public enum GenerationProvider: String, Codable, Equatable, Sendable {
     case legacyCLI
     case chatGPT

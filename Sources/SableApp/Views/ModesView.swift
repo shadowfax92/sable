@@ -16,6 +16,10 @@ struct ModesPane: View {
     @EnvironmentObject private var model: MainWindowModel
     @State private var selectedID: UUID?
     @State private var pendingDeletion: SableMode?
+    /// Bumped by each reveal request and made part of the editor's identity, so
+    /// the editor is rebuilt and opens "Provider & model" expanded even when
+    /// that mode was already selected with the section collapsed by hand.
+    @State private var revealCount = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -55,7 +59,7 @@ struct ModesPane: View {
             Group {
                 if let id = selectedID, let mode = binding(for: id) {
                     ModeDetail(mode: mode)
-                        .id(id)
+                        .id([id.uuidString, String(revealCount)])
                 } else {
                     Text("Select a mode")
                         .foregroundStyle(.secondary)
@@ -99,7 +103,9 @@ struct ModesPane: View {
     private func revealRequestedMode() {
         guard let id = model.modeModelReveal else { return }
         model.modeModelReveal = nil
-        if model.settings.mode(withID: id) != nil { selectedID = id }
+        guard model.settings.mode(withID: id) != nil else { return }
+        selectedID = id
+        revealCount += 1
     }
 
     private func addMode() {
