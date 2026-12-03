@@ -48,6 +48,8 @@ public actor DirectGenerationModelCatalog: GenerationModelCatalog {
     /// same-account request. Epochs prevent older responses from repopulating a
     /// refreshed cache; the live-token checks below still reject account changes.
     public func invalidate(provider: GenerationProvider? = nil) {
+        // "All" is every provider with a catalog. A new direct provider must be
+        // added here, or a full invalidation leaves its list stale.
         for target in provider.map({ [$0] }) ?? [.chatGPT, .openRouter, .openCode] {
             drop(target)
             if target == .openRouter { nonReasoningModels = [] }

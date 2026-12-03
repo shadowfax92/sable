@@ -533,6 +533,41 @@ final class DirectGenerationTests: XCTestCase {
         XCTAssertEqual((explicit["reasoning"] as? [String: String])?["effort"], "none")
     }
 
+    /// Gateways that fill every delta field send `tool_calls` and
+    /// `function_call` as JSON null or an empty array on plain text chunks.
+    /// Neither is a tool call, so the answer is delivered. A real tool call
+    /// still ends the rewrite as incomplete.
+    func testOpenRouterTreatsNullAndEmptyToolCallsAsPlainText() async throws {
+        func stream(delta extra: [String: Any]) -> String {
+            var delta: [String: Any] = ["content": "result"]
+            delta.merge(extra) { _, new in new }
+            return sse(["choices": [["index": 0, "delta": delta]]])
+                + sse(["choices": [["index": 0, "delta": extra, "finish_reason": "stop"]]])
+                + "data: [DONE]\n\n"
+        }
+        func adapter(_ body: String) -> OpenRouterGenerationAdapter {
+            OpenRouterGenerationAdapter(keyStore: GenerationTestKeys(), catalog: FixedGenerationCatalog(),
+                                        httpClient: ScriptedGenerationHTTP([.sse(body)]))
+        }
+        let plain: [[String: Any]] = [
+            ["tool_calls": NSNull()],
+            ["tool_calls": [Any]()],
+            ["function_call": NSNull()],
+            ["tool_calls": NSNull(), "function_call": NSNull()],
+        ]
+        for extra in plain {
+            let output = try await adapter(stream(delta: extra)).rewrite(rewriteRequest(.openRouter))
+            XCTAssertEqual(output, "result", "\(extra)")
+        }
+        let calls: [[String: Any]] = [
+            ["tool_calls": [["index": 0, "id": "call_fixture", "type": "function", "function": ["name": "lookup", "arguments": "{}"]]]],
+            ["function_call": ["name": "lookup", "arguments": "{}"]],
+        ]
+        for extra in calls {
+            await expectError(.incomplete) { try await adapter(stream(delta: extra)).rewrite(self.rewriteRequest(.openRouter)) }
+        }
+    }
+
     func testOpenRouterRejectsMissingDoneLengthAndLateErrors() async throws {
         let partial = sse(["choices": [["index": 0, "delta": ["content": "partial"]]]])
         let cases: [(String, GenerationError)] = [

@@ -64,9 +64,17 @@ struct ServerSentEvents {
 /// Providers share framing but have different success contracts, chosen by the
 /// wire protocol the provider speaks. Chat Completions is complete at its stop
 /// chunk and Responses at its completed response fence; seeing text or
-/// output_text.done alone is never sufficient. What must follow a stop chunk is
-/// the one per-provider difference: OpenRouter still needs [DONE], and OpenCode
-/// may also simply end (see `textAtEndOfStream`).
+/// output_text.done alone is never sufficient.
+///
+/// Within Chat Completions, strictness about details that do not decide
+/// completeness is still per provider, in three places:
+/// - after the stop chunk, OpenRouter needs `[DONE]`; OpenCode may also simply
+///   end (`textAtEndOfStream`);
+/// - a chunk without `choices`, or a choice without `index`, is rejected for
+///   OpenRouter and ignored or defaulted for OpenCode (`consumeChatCompletions`);
+/// - a missing `Content-Type` is rejected for OpenRouter only
+///   (`generationTextStream`).
+/// A further Chat Completions provider has to choose a side in each.
 struct GenerationStreamConsumer {
     let provider: GenerationProvider
     private var text = ""
@@ -168,13 +176,12 @@ struct GenerationStreamConsumer {
     }
 
     private mutating func consumeChatCompletions(_ payload: [String: Any]) throws -> String? {
-        // OpenCode produces this shape by translating other vendors' streams,
-        // and that translation has not been observed with a paid key. Two
-        // details that say nothing about whether the answer is whole are
-        // therefore not grounds to reject it: a chunk with no `choices` (it
-        // carries no output) and a choice with no `index` (one choice was
-        // requested). The stop chunk remains the only thing that completes a
-        // rewrite. OpenRouter's stream is known and stays strict.
+        // OpenCode produces this shape by translating other vendors' streams.
+        // Two details that say nothing about whether the answer is whole are
+        // not grounds to reject it: a chunk with no `choices` (it carries no
+        // output) and a choice with no `index` (one choice was requested). The
+        // stop chunk remains the only thing that completes a rewrite.
+        // OpenRouter's stream stays strict.
         let isTranslated = provider == .openCode
         guard let choices = payload["choices"] as? [[String: Any]] else {
             if isTranslated { return nil }

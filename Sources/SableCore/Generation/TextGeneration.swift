@@ -73,8 +73,9 @@ public struct GenerationModel: Equatable, Identifiable, Sendable {
 /// selection, and explains a rejection after the fact. It is never a gate: an
 /// explicitly stored model is sent as stored and only the provider can refuse
 /// it. A list says what a provider chooses to display, which can change while
-/// the model keeps working, and treating it as authoritative made a healthy
-/// provider look broken. OpenRouter is the documented exception; see its adapter.
+/// the model keeps working, so it cannot stand in for the provider's answer.
+/// OpenRouter is the one exception: its adapter still refuses a slug its
+/// catalog does not list, because that catalog is its whole routable set.
 public protocol GenerationModelCatalog: Sendable {
     func models(for provider: GenerationProvider) async throws -> [GenerationModel]
 }

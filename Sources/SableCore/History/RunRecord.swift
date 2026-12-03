@@ -79,6 +79,10 @@ public struct RunFailureDiagnostic: Codable, Equatable, Sendable {
                 modelListed = failure.modelListed
             }
         case let error as ConnectionError:
+            // The kind is the case's name and is persisted, so renaming a
+            // `ConnectionError` case changes what older history says. The
+            // cases carry no associated values, so no message text can ride
+            // along.
             self.init(kind: "connection.\(error)")
         default:
             return nil
