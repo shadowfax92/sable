@@ -33,16 +33,25 @@ endpoints. Populate the ChatGPT model picker from the account's `/v1/models`
 catalog (`models`, visible entries, `slug`, `display_name`), preserving order.
 That catalog is a display list. It fills the picker, resolves "Automatic" and
 explains a rejection afterwards; it must never be used to refuse a model the
-user stored. Only the provider's own error rejects a model.
+user stored. Only the provider's own error rejects a model. OpenRouter is the
+one exception: its adapter refuses a slug that OpenRouter's catalog omits before
+sending, because that catalog is the provider's whole routable set and the
+adapter already needs it for the reasoning option.
 
 OpenCode Console is a third direct provider, selected explicitly and billed to
 the key's workspace. It posts to
 `https://opencode.ai/inference/openai/v1/chat/completions` with a per-rewrite
 `x-opencode-session` header and reuses the Chat Completions stream parser. Its
 model list is `https://opencode.ai/inference/v1/models`. A new provider needs a
-`GenerationProvider` case, an adapter, a catalog branch and a
-`GenerationWireProtocol`; the stream consumer is chosen by protocol, not by
-provider.
+`GenerationProvider` case, an adapter, a catalog branch with its entry in
+`DirectGenerationModelCatalog.invalidate()`, and a `GenerationWireProtocol`. The
+stream parser is chosen by protocol, not by provider. How strictly a Chat
+Completions stream is held to its format is still decided per provider; the
+`GenerationStreamConsumer` comment lists the three places.
+
+Settings take effect only once they are on disk. `SettingsPersistence` is the
+one save path: a failed write leaves the previous settings in effect, and the
+app puts the window back and shows the reason.
 
 ## Deep modules and seams
 

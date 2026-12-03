@@ -84,18 +84,23 @@ any request. The menu lists the paid text models your key can use. Free-tier
 models are left out because OpenCode serves them only inside its own client.
 
 Sable asks before the first use of OpenCode, because versions from before
-OpenCode support cannot read settings that name it. If you go back to one, it
-starts with default settings and can overwrite your modes. Sable keeps the last
-settings file those versions can read at
-`~/.config/sable/settings.before-opencode.json`.
+OpenCode support cannot read settings that name it or history that holds an
+OpenCode run. If you go back to one, it starts with default settings and can
+overwrite your modes. It also shows an empty history and records no new runs;
+the history file stays intact unless you clear history there. Before OpenCode is
+first saved, Sable keeps the last settings file those versions can read at
+`~/.config/sable/settings.before-opencode.json`. If that copy cannot be written,
+OpenCode is not selected and Sable says why.
 
 ### The model a rewrite uses
 
 Each mode uses the provider and model chosen in Settings unless the mode sets
-its own under **Provider & model**; Settings names the modes that do. The model
-you chose is sent as stored. A provider's model list fills the menu and never
-blocks a rewrite, so a model the list omits is marked "not listed" and still
-sent. When a provider rejects a model, the failure names the model, says
+its own under **Provider & model**; Settings names the modes that do. For
+ChatGPT and OpenCode the model you chose is sent as stored: the model list
+fills the menu and never blocks a rewrite, so a model the list omits is marked
+"not listed" and still sent. OpenRouter is the exception. Its list is its whole
+catalog, so Sable refuses a model that list omits before sending anything.
+When a provider rejects a model, the failure names the model, says
 whether it is set on the mode or in Settings, and **Choose model** opens that
 place. History keeps each failure's HTTP status, provider code, request ID and
 the model that was sent.
@@ -164,7 +169,11 @@ History or Settings from the utility window; **Cmd-,** opens Settings.
 
 Preferences live in `~/.config/sable/settings.json`; credentials never live there.
 If Sable cannot read that file, it starts with defaults, says so in Settings and
-first keeps the file as `settings.unreadable-<date>.json` beside it.
+first keeps the file as `settings.unreadable-<date>.json` beside it. If it cannot
+keep that copy, it saves nothing over the file until you move it aside, or
+repair it and restart Sable.
+A change that cannot be saved is undone on screen, and Sable says why; the
+settings in the file stay in effect.
 New installs select ChatGPT; existing installs keep their provider until an
 explicit choice or successful Continue with ChatGPT. Review is the default for
 both new and existing installs. The advanced CLI section preserves Claude/Codex
