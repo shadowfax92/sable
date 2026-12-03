@@ -31,7 +31,10 @@ func generationJSON(client: any GenerationHTTPClient, request: URLRequest, provi
     } catch { throw generationNetworkError(error) }
 }
 
-func generationTextStream(client: any GenerationHTTPClient, request: URLRequest, provider: GenerationProvider) async throws -> String {
+/// `model` is the slug this exchange carries. Only the adapter that built the
+/// request knows it, so it is stamped onto any provider failure here, where every
+/// admission and stream failure of the exchange leaves this layer.
+func generationTextStream(client: any GenerationHTTPClient, request: URLRequest, provider: GenerationProvider, model: String) async throws -> String {
     let credential = generationCredential(in: request)
     var status: Int?
     var requestID: String?
@@ -79,7 +82,13 @@ func generationTextStream(client: any GenerationHTTPClient, request: URLRequest,
             throw GenerationError.providerFailure(GenerationFailure(provider: provider, status: status, payload: object, requestID: requestID, redacting: credential))
         }
         throw GenerationError.interrupted
-    } catch { throw generationNetworkError(error) }
+    } catch {
+        let mapped = generationNetworkError(error)
+        if case GenerationError.providerFailure(let failure) = mapped {
+            throw GenerationError.providerFailure(failure.sending(model: model))
+        }
+        throw mapped
+    }
 }
 
 /// Keep the active bearer available only for scrubbing server diagnostic fields.

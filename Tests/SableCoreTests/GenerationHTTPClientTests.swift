@@ -11,7 +11,7 @@ final class GenerationHTTPClientTests: XCTestCase {
             configuration.protocolClasses = [GenerationURLProtocol.self]
             let client = URLSessionGenerationHTTPClient(configuration: configuration)
             let task = Task {
-                try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT)
+                try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT, model: "fixture-model")
             }
             try await waitForProtocol { GenerationURLProtocol.started(scenario) }
             task.cancel()
@@ -28,7 +28,7 @@ final class GenerationHTTPClientTests: XCTestCase {
         let client = URLSessionGenerationHTTPClient(configuration: configuration)
         do {
             _ = try await withGenerationDeadline(seconds: 0.05) {
-                try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT)
+                try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT, model: "fixture-model")
             }
             XCTFail("Expected deadline")
         } catch { XCTAssertEqual(error as? GenerationError, .deadlineExceeded) }
@@ -41,7 +41,7 @@ final class GenerationHTTPClientTests: XCTestCase {
         configuration.protocolClasses = [GenerationURLProtocol.self]
         let client = URLSessionGenerationHTTPClient(configuration: configuration)
         let output = try await withGenerationDeadline(seconds: 1) {
-            try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT)
+            try await generationTextStream(client: client, request: URLRequest(url: URL(string: "https://generation.invalid/\(scenario)")!), provider: .chatGPT, model: "fixture-model")
         }
         XCTAssertEqual(output, "complete")
         try await waitForProtocol { GenerationURLProtocol.stopped(scenario) }

@@ -51,11 +51,77 @@ final class ExplicitModelRoutingTests: XCTestCase {
             XCTAssertEqual(failure.code, "subscription_sharing_unsupported_capability")
             XCTAssertEqual(failure.parameter, "model")
             XCTAssertEqual(failure.requestID, "req_fixture")
+            XCTAssertTrue(failure.rejectsModel)
+            XCTAssertEqual(failure.model, pinned, "The failure records the slug that was actually sent")
         } catch {
             XCTFail("Expected providerFailure, got \(error)")
         }
-        // One attempt: no retry with another model and no other provider.
-        XCTAssertEqual(http.count(of: "/v1/responses"), 1)
+        // One attempt: no retry with another model and no other provider. The
+        // provider named the model, so the list is not needed to explain it.
+        XCTAssertEqual(http.paths, ["/v1/responses"])
+    }
+
+    func testOnlyAProviderErrorThatNamesTheModelCountsAsAModelRejection() async throws {
+        let cases: [(body: String, status: Int, rejectsModel: Bool)] = [
+            (#"{"error":{"code":"model_not_found","param":null,"message":"synthetic"}}"#, 404, true),
+            (#"{"error":{"code":"subscription_sharing_unsupported_capability","param":"instructions","message":"synthetic"}}"#, 400, false),
+            (#"{"error":{"code":"invalid_request_error","message":"synthetic"}}"#, 400, false),
+        ]
+        for item in cases {
+            let http = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin),
+                                             "/v1/responses": .json(item.body, status: item.status)])
+            let failure = try await providerFailure(from: http)
+            XCTAssertEqual(failure.rejectsModel, item.rejectsModel, item.body)
+            XCTAssertEqual(failure.status, item.status)
+            XCTAssertEqual(failure.model, pinned)
+            XCTAssertEqual(http.count(of: "/v1/responses"), 1)
+        }
+    }
+
+    func testAModelRejectionThatArrivesLateInTheStreamIsClassifiedTheSame() async throws {
+        let late = fixtureSSE(["type": "response.failed", "response": ["error": ["code": "model_not_found", "message": "synthetic"]]])
+        let http = RoutedGenerationHTTP(["/v1/responses": .sse(late)])
+        let failure = try await providerFailure(from: http)
+        XCTAssertTrue(failure.rejectsModel)
+        XCTAssertEqual(failure.status, 200, "A stream failure keeps its real admission status")
+        XCTAssertEqual(failure.model, pinned)
+    }
+
+    /// A 400 or 404 that names no field is inconclusive. It stays the provider's
+    /// own failure, and whether the list shows the slug is attached as context.
+    func testAnUnattributedRejectionKeepsItsErrorAndGainsListVisibilityAsContext() async throws {
+        let unattributed = RoutedGenerationHTTP.Plan.json(#"{"error":{"message":"synthetic"}}"#, status: 400)
+        let cases: [(models: RoutedGenerationHTTP.Plan, listed: Bool?)] = [
+            (.json(listWithoutPin), false),
+            (.json(#"{"models":[{"visibility":"list","slug":"gpt-5.6-terra","display_name":"GPT-5.6 Terra"}]}"#), true),
+            (.json("{}", status: 503), nil),
+        ]
+        for item in cases {
+            let http = RoutedGenerationHTTP(["/v1/models": item.models, "/v1/responses": unattributed])
+            let failure = try await providerFailure(from: http)
+            XCTAssertFalse(failure.rejectsModel, "Missing from a display list is not a confirmed model rejection")
+            XCTAssertEqual(failure.modelListed, item.listed)
+            XCTAssertEqual(failure.status, 400)
+            XCTAssertEqual(failure.requestID, "req_fixture")
+            XCTAssertEqual(failure.model, pinned)
+            // The list explains the failure afterwards. It never causes a retry.
+            XCTAssertEqual(http.paths, ["/v1/responses", "/v1/models"])
+        }
+    }
+
+    func testAutomaticSelectionResolvesFromTheListAndAFailureRecordsWhatWasSent() async throws {
+        let http = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin), "/v1/responses": .sse(success)])
+        _ = try await adapter(http).rewrite(request(model: nil))
+        XCTAssertEqual(try http.body(of: "/v1/responses")["model"] as? String, "gpt-6-luna")
+
+        let rejecting = RoutedGenerationHTTP(["/v1/models": .json(listWithoutPin),
+                                              "/v1/responses": .json(#"{"error":{"code":"model_not_found"}}"#, status: 404)])
+        do {
+            _ = try await adapter(rejecting).rewrite(request(model: nil))
+            XCTFail("Expected the provider's rejection")
+        } catch GenerationError.providerFailure(let failure) {
+            XCTAssertEqual(failure.model, "gpt-6-luna", "No setting stores the resolved slug, so the failure must")
+        }
     }
 
     /// The app-wide choice and one mode's override name different models. Each
@@ -94,6 +160,17 @@ final class ExplicitModelRoutingTests: XCTestCase {
             catalog: DirectGenerationModelCatalog(connection: connection, httpClient: http),
             httpClient: http
         )
+    }
+
+    /// Runs one rewrite of the pinned model and returns the provider failure.
+    private func providerFailure(from http: RoutedGenerationHTTP, file: StaticString = #filePath, line: UInt = #line) async throws -> GenerationFailure {
+        do {
+            _ = try await adapter(http).rewrite(request(model: pinned))
+        } catch GenerationError.providerFailure(let failure) {
+            return failure
+        }
+        XCTFail("Expected a provider failure", file: file, line: line)
+        throw GenerationError.invalidResponse
     }
 
     private func request(model: String?) -> GenerationRequest {

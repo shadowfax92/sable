@@ -12,6 +12,14 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
     public let parameter: String?
     public let requestID: String?
     public let bodyShape: BodyShape
+    /// The model slug the failed request carried, stamped by the exchange that
+    /// sent it. For an automatic selection this is the slug Sable resolved, which
+    /// no setting records, so it is the only durable trace of what was asked for.
+    public private(set) var model: String?
+    /// Whether the provider's model list showed `model` when Sable looked *after*
+    /// an inconclusive rejection. Context for the user only: nil when the list was
+    /// not consulted or could not be read. It never blocks or re-routes a request.
+    public private(set) var modelListed: Bool?
 
     init(provider: GenerationProvider, status: Int?, payload: [String: Any], requestID: String?, redacting credential: ConnectionSecret? = nil) {
         self.provider = provider
@@ -26,7 +34,39 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
         self.requestID = Self.safeMetadata(requestID, redacting: credential)
     }
 
+    /// OpenRouter reports the HTTP-like status of a late stream failure as a
+    /// numeric `code`; an admission failure has it as the real HTTP status.
+    public var effectiveStatus: Int? { Int(code ?? "") ?? status }
+
+    /// True only when the provider itself identified the model: its error points
+    /// at the `model` field or carries the model-not-found code. This is the one
+    /// case that justifies sending the user straight to the model setting.
+    public var rejectsModel: Bool { parameter == "model" || code == "model_not_found" }
+
+    /// A 400 or 404 that names no field. The request was refused and the model
+    /// may or may not be why, so the failure stays a plain provider failure and
+    /// catalog visibility is added as optional context (see `directRewrite`).
+    var isInconclusiveRejection: Bool {
+        !rejectsModel && parameter == nil && (status == 400 || status == 404)
+    }
+
+    func sending(model: String) -> GenerationFailure {
+        var copy = self
+        copy.model = model
+        return copy
+    }
+
+    func noting(modelListed: Bool?) -> GenerationFailure {
+        var copy = self
+        copy.modelListed = modelListed
+        return copy
+    }
+
     public var errorDescription: String? {
+        let name = provider == .openRouter ? "OpenRouter" : "ChatGPT"
+        if rejectsModel {
+            return "\(name) did not accept the model \(model ?? "this request used"). Choose another model."
+        }
         switch code {
         case "subscription_sharing_user_not_eligible":
             return "ChatGPT plan usage is unavailable for this account, workspace or policy. Check your account eligibility."
@@ -35,7 +75,12 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
         case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable":
             return "ChatGPT usage is temporarily unavailable. Your connection is preserved; try again later."
         case "subscription_sharing_unsupported_capability":
-            return "ChatGPT rejected an unsupported request option. Choose an available model or check the integration."
+            // `param == "model"` returned above. Any other field belongs to the
+            // request Sable builds, so a different model would not help.
+            if let parameter {
+                return "ChatGPT rejected the request option \"\(parameter)\". Changing the model will not help; check for a Sable update."
+            }
+            return "ChatGPT rejected an unsupported request option. Check for a Sable update."
         case "subscription_sharing_route_not_supported":
             return "ChatGPT rejected this API route. Check the integration's Responses endpoint."
         case "subscription_sharing_invalid_user":
@@ -44,15 +89,24 @@ public struct GenerationFailure: Error, Equatable, Sendable, LocalizedError {
             return "ChatGPT plan permission was not accepted. Check the account's grant and the integration configuration."
         default: break
         }
-        let name = provider == .openRouter ? "OpenRouter" : "ChatGPT"
-        switch Int(code ?? "") ?? status {
+        switch effectiveStatus {
         case 401: return "\(name) rejected authentication. Check the selected account or saved key and permissions."
         case 402: return "OpenRouter has insufficient credit. Check your balance; no other billing path was used."
         case 403: return "\(name) denied this request. Check account permissions, policy and serving region."
         case 429: return "\(name) is rate limited. Pause requests and check usage before trying again."
         case 503: return "\(name) is temporarily unavailable. Your connection is preserved; try again later."
-        default: return "\(name) could not complete this request. Try again later or check the provider settings."
+        default: break
         }
+        if isInconclusiveRejection, let status {
+            // Say what is known and no more: the provider refused the request,
+            // and the list is a hint about the cause rather than a verdict.
+            var text = "\(name) rejected this request (HTTP \(status))."
+            if modelListed == false, let model {
+                text += " \(model) is not in \(name)'s current model list, which may be the cause."
+            }
+            return text
+        }
+        return "\(name) could not complete this request. Try again later or check the provider settings."
     }
 
     /// Recovery text recognizes known codes, while diagnostics retain future
@@ -78,7 +132,7 @@ extension GenerationError: LocalizedError {
         case .missingCLIContext: return "Advanced CLI generation needs its runtime settings."
         case .missingOpenRouterKey: return "Save an OpenRouter API key in Settings before using OpenRouter."
         case .noModels: return "No text models are available for this provider. Check your account and model access."
-        case .modelUnavailable: return "The selected model is unavailable. Choose a model from the provider's catalog."
+        case .modelUnavailable: return "OpenRouter does not list the selected model. Choose a model from its catalog."
         case .accountChanged: return "The ChatGPT account changed during this request. Run the rewrite again."
         case .invalidResponse: return "The provider returned an invalid response. No partial output was delivered."
         case .interrupted: return "The response stream ended before completion. Run the rewrite again."

@@ -68,6 +68,13 @@ public struct GenerationModel: Equatable, Identifiable, Sendable {
 
 /// Discovery stays behind the generation module. Account changes invalidate
 /// cached choices; discovery failure cannot trigger a provider switch.
+///
+/// A catalog is advisory. It feeds model pickers, resolves an automatic
+/// selection, and explains a rejection after the fact. It is never a gate: an
+/// explicitly stored model is sent as stored and only the provider can refuse
+/// it. A list says what a provider chooses to display, which can change while
+/// the model keeps working, and treating it as authoritative made a healthy
+/// provider look broken. OpenRouter is the documented exception; see its adapter.
 public protocol GenerationModelCatalog: Sendable {
     func models(for provider: GenerationProvider) async throws -> [GenerationModel]
 }
@@ -78,7 +85,10 @@ public enum GenerationError: Error, Equatable, Sendable {
     case notImplemented(GenerationProvider)
     case missingCLIContext
     case missingOpenRouterKey
+    /// An automatic selection found nothing to resolve to.
     case noModels
+    /// OpenRouter's catalog does not list the explicit slug. No other provider
+    /// rejects a model locally; their rejections arrive as `providerFailure`.
     case modelUnavailable
     case accountChanged
     case invalidResponse

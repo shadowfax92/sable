@@ -490,13 +490,24 @@ final class DirectGenerationTests: XCTestCase {
         }
     }
 
-    func testExplicitDirectModelDoesNotUseLegacyAliasOrFallback() async {
-        let http = ScriptedGenerationHTTP([])
+    func testExplicitDirectModelIsSentVerbatimWithoutSubstitutionOrRetry() async throws {
+        // A slug the provider does not know is still sent exactly as stored. The
+        // provider's refusal comes back typed, and nothing else is tried.
+        let http = ScriptedGenerationHTTP([.init(status: 404, contentType: "application/json",
+                                                 body: Data(#"{"error":{"code":"model_not_found"}}"#.utf8))])
         var request = rewriteRequest()
         request.selection.model = "sonnet"
-        let adapter = testChatGPT(http: http)
-        await expectError(.modelUnavailable) { try await adapter.rewrite(request) }
-        XCTAssertTrue(http.requests.isEmpty)
+        do {
+            _ = try await testChatGPT(http: http).rewrite(request)
+            XCTFail("Expected the provider's rejection")
+        } catch GenerationError.providerFailure(let failure) {
+            XCTAssertEqual(failure.status, 404)
+            XCTAssertTrue(failure.rejectsModel)
+            XCTAssertEqual(failure.model, "sonnet")
+        }
+        XCTAssertEqual(http.requests.map { $0.url!.absoluteString }, ["https://api.openai.com/v1/responses"])
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: http.requests[0].httpBody!) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "sonnet")
     }
 
     func testOpenRouterRequestDefaultAndExplicitModelAndFullCompletion() async throws {
