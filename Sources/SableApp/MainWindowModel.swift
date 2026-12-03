@@ -115,9 +115,10 @@ final class MainWindowModel: ObservableObject {
     @Published var modelCatalogs: [GenerationProvider: ModelCatalogState] = [:]
     /// Per-provider API key state. Read through `apiKey(for:)`.
     @Published var apiKeys: [GenerationProvider: APIKeyState] = [:]
-    /// Set at launch when the settings file could not be read and the app is
-    /// running on defaults. Shown at the top of Settings so that state is never
-    /// mistaken for the user's own configuration.
+    /// Set when the app started on defaults because the settings file could
+    /// not be read. Shown at the top of Settings so that state is never
+    /// mistaken for the user's own configuration. It says what has become of
+    /// that file, so the coordinator refreshes it after every save attempt.
     @Published var settingsNotice: String?
     /// True for the whole session after such a launch. The OpenCode
     /// confirmation reads it: the copy it would otherwise promise is of a

@@ -69,6 +69,18 @@ public final class SableSettingsStore {
         return try JSONDecoder().decode(SableSettings.self, from: data)
     }
 
+    /// What is at the settings path right now.
+    enum FileState { case missing, readable, unreadable }
+
+    /// Looks at the file without changing anything. `load()` cannot answer
+    /// this: it writes a seed when the file is missing.
+    func fileState() -> FileState {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        guard let data = try? Data(contentsOf: url),
+              (try? JSONDecoder().decode(SableSettings.self, from: data)) != nil else { return .unreadable }
+        return .readable
+    }
+
     /// The load for app start, which must succeed. A file this build cannot
     /// read is usually one a newer build wrote, or a damaged hand edit. The app
     /// then runs on defaults, and its first autosave would replace the file and

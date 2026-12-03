@@ -117,13 +117,8 @@ final class AppCoordinator {
         let model = mainWindow.model
         model.applyLoadedSettings(settings)
         model.settingsURL = persistence.settingsURL
-        if loaded.isFallback {
-            model.startedOnUnreadableSettings = true
-            model.settingsNotice = "Sable couldn't read its settings file and started with defaults. "
-                + (loaded.preservedCopy.map { "Your previous file was kept at \($0.path)." }
-                    ?? "It couldn't keep a copy of that file, so it won't save changes over it. "
-                        + "Move \(persistence.settingsURL.path) aside to start over, or repair it and restart Sable.")
-        }
+        model.startedOnUnreadableSettings = loaded.isFallback
+        model.settingsNotice = persistence.unreadableFileNotice
         // Only genuinely new installs default to the now-concrete direct path.
         // Existing files retain their provider, custom modes, IDs and CLI values.
         if !hasSettings {
@@ -582,8 +577,9 @@ final class AppCoordinator {
         else { updateStatus("Could not write the clipboard. The output is still in History.") }
     }
 
-    /// Every settings write goes through here: the window's autosave, the
-    /// provider adopted after a ChatGPT sign-in, and the first-install default.
+    /// Every settings write the app makes once it has loaded goes through
+    /// here: the window's autosave, the provider adopted after a ChatGPT
+    /// sign-in, and the first-install default.
     ///
     /// New settings take effect only after the write succeeds. On failure the
     /// previous settings stay in effect, mode shortcuts stay as they were, the
@@ -594,6 +590,10 @@ final class AppCoordinator {
     @discardableResult
     private func saveSettings(_ newSettings: SableSettings) -> Bool {
         let previous = settings
+        // A save attempt can change what became of a file that was unreadable
+        // at launch (kept, moved away, repaired), so its notice is refreshed
+        // whichever way the attempt ends.
+        defer { mainWindow.model.settingsNotice = persistence.unreadableFileNotice }
         do {
             try persistence.save(newSettings)
         } catch {

@@ -60,6 +60,8 @@ final class SettingsPersistenceTests: XCTestCase {
         try original.write(to: url)
         let persistence = SettingsPersistence(store: SableSettingsStore(url: url))
         let loaded = persistence.load().settings
+        XCTAssertNil(persistence.unreadableFile, "A file that loads normally has nothing to guard")
+        XCTAssertNil(persistence.unreadableFileNotice)
         let directory = url.deletingLastPathComponent()
         // An atomic write creates its file in the directory, so a read-only
         // directory fails it without touching the existing file.
@@ -96,6 +98,7 @@ final class SettingsPersistenceTests: XCTestCase {
         let loaded = persistence.load()
         XCTAssertTrue(loaded.isFallback)
         XCTAssertNil(loaded.preservedCopy)
+        XCTAssertEqual(persistence.unreadableFile, .unprotected)
 
         // Both kinds of save the app makes: the user's edit, and the provider
         // adopted after a ChatGPT sign-in.
@@ -112,6 +115,11 @@ final class SettingsPersistenceTests: XCTestCase {
             }
             XCTAssertEqual(persistence.saved, loaded.settings)
             XCTAssertEqual(try Data(contentsOf: url), unreadable, "The unreadable file is untouched")
+            // The copy still fails, so the protection and its notice stay.
+            XCTAssertEqual(persistence.unreadableFile, .unprotected)
+            let notice = try XCTUnwrap(persistence.unreadableFileNotice)
+            XCTAssertTrue(notice.contains("won't save changes over it"), notice)
+            XCTAssertTrue(notice.contains(url.path), notice)
         }
 
         // Once the copy can be made, the next save keeps it first and proceeds.
@@ -120,6 +128,118 @@ final class SettingsPersistenceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: blockedCopy), unreadable)
         XCTAssertEqual(persistence.saved, edited)
         XCTAssertEqual(try SableSettingsStore(url: url).load(), edited)
+        // The notice now says where the original went, and no longer claims
+        // that nothing is saved over it.
+        XCTAssertEqual(persistence.unreadableFile, .preserved(copy: blockedCopy))
+        let notice = try XCTUnwrap(persistence.unreadableFileNotice)
+        XCTAssertTrue(notice.contains("was kept at \(blockedCopy.path)"), notice)
+        XCTAssertFalse(notice.contains("won't save"), notice)
+    }
+
+    /// The user repairs the file while Sable is still running on defaults. A
+    /// copy of it would now succeed, but saving would put those defaults in
+    /// its place. The repair must stay byte for byte, through every kind of
+    /// save, until a restart loads it.
+    func testAFileRepairedWhileSableRunsIsLeftUnchangedUntilRestart() throws {
+        let (url, _, _) = try unreadableFileWithBlockedCopy()
+        let persistence = SettingsPersistence(store: SableSettingsStore(url: url))
+        let loaded = persistence.load()
+        var edited = loaded.settings
+        edited.timeoutSeconds = 45
+        XCTAssertThrowsError(try persistence.save(edited), "Guarded while unreadable")
+
+        let repaired = Data(preOpenCodeFile.replacingOccurrences(of: "Fix Grammar", with: "Owner Custom Mode").utf8)
+        try repaired.write(to: url)
+        // A new modification date gives the copy a name nothing occupies.
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_577_836_800)], ofItemAtPath: url.path)
+
+        var signedIn = loaded.settings
+        signedIn.generation = GenerationSelection(provider: .chatGPT)
+        for attempt in [edited, signedIn] {
+            XCTAssertThrowsError(try persistence.save(attempt)) { error in
+                guard case .repairedFileAwaitsRestart(let file) = error as? SettingsPersistence.SaveFailure else {
+                    return XCTFail("Expected repairedFileAwaitsRestart, got \(error)")
+                }
+                XCTAssertEqual(file, url)
+                let text = error.localizedDescription
+                XCTAssertTrue(text.contains("Restart Sable"), text)
+                XCTAssertTrue(text.contains("unchanged"), text)
+            }
+            XCTAssertEqual(try Data(contentsOf: url), repaired, "The repaired file is byte-identical")
+            XCTAssertEqual(persistence.saved, loaded.settings, "The session's defaults stay in effect")
+            XCTAssertEqual(persistence.unreadableFile, .repaired)
+        }
+        let notice = try XCTUnwrap(persistence.unreadableFileNotice)
+        XCTAssertTrue(notice.contains("can be read again"), notice)
+        XCTAssertTrue(notice.contains("Restart Sable to load it"), notice)
+        XCTAssertFalse(notice.contains("Move"), notice)
+        // The repair was not turned into an "unreadable" copy either.
+        let names = try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path)
+        XCTAssertFalse(names.contains("settings.unreadable-20200101-000000.json"), "\(names)")
+
+        // The restart: a new session reads the repaired file as an ordinary one.
+        let restarted = SettingsPersistence(store: SableSettingsStore(url: url))
+        let reloaded = restarted.load()
+        XCTAssertFalse(reloaded.isFallback)
+        XCTAssertNil(restarted.unreadableFile)
+        XCTAssertNil(restarted.unreadableFileNotice)
+        XCTAssertEqual(reloaded.settings.modes.map(\.name), ["Owner Custom Mode"])
+        XCTAssertEqual(reloaded.settings.modes[0].generation, GenerationSelection(provider: .chatGPT, model: "gpt-5.6-terra"))
+    }
+
+    /// The likely way into the guard: a file Sable has no permission to read,
+    /// so neither the load nor the copy can open it. Restoring the permission
+    /// is a repair like any other.
+    func testAFileWithoutReadPermissionIsGuardedAndSurvivesItsRepair() throws {
+        let url = try temporaryFile()
+        let original = Data(preOpenCodeFile.utf8)
+        try original.write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        let persistence = SettingsPersistence(store: SableSettingsStore(url: url))
+
+        let loaded = persistence.load()
+        XCTAssertTrue(loaded.isFallback)
+        XCTAssertNil(loaded.preservedCopy)
+        var edited = loaded.settings
+        edited.timeoutSeconds = 45
+        XCTAssertThrowsError(try persistence.save(edited)) { error in
+            guard case .unreadableFileUnprotected = error as? SettingsPersistence.SaveFailure else {
+                return XCTFail("Expected unreadableFileUnprotected, got \(error)")
+            }
+        }
+        XCTAssertEqual(persistence.unreadableFile, .unprotected)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        XCTAssertEqual(try Data(contentsOf: url), original, "The guarded save wrote nothing")
+        XCTAssertThrowsError(try persistence.save(edited)) { error in
+            guard case .repairedFileAwaitsRestart = error as? SettingsPersistence.SaveFailure else {
+                return XCTFail("Expected repairedFileAwaitsRestart, got \(error)")
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(persistence.unreadableFile, .repaired)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: url.deletingLastPathComponent().path), ["settings.json"])
+    }
+
+    /// A repaired file is not a dead end: moving it away afterwards is still
+    /// the user's way to let this session save.
+    func testARepairedFileThatIsThenMovedAwayLetsSavesResume() throws {
+        let (url, _, _) = try unreadableFileWithBlockedCopy()
+        let persistence = SettingsPersistence(store: SableSettingsStore(url: url))
+        var edited = persistence.load().settings
+        edited.timeoutSeconds = 45
+        let repaired = Data(preOpenCodeFile.utf8)
+        try repaired.write(to: url)
+        XCTAssertThrowsError(try persistence.save(edited))
+        XCTAssertEqual(persistence.unreadableFile, .repaired)
+
+        let movedAside = url.deletingLastPathComponent().appendingPathComponent("kept-by-the-user.json")
+        try FileManager.default.moveItem(at: url, to: movedAside)
+        try persistence.save(edited)
+        XCTAssertEqual(persistence.unreadableFile, .movedAway)
+        XCTAssertEqual(persistence.saved, edited)
+        XCTAssertEqual(try Data(contentsOf: movedAside), repaired)
     }
 
     /// Moving the unreadable file away is the user's own recovery: there is
@@ -136,6 +256,10 @@ final class SettingsPersistenceTests: XCTestCase {
         try persistence.save(edited)
         XCTAssertEqual(persistence.saved, edited)
         XCTAssertEqual(try Data(contentsOf: movedAside), unreadable)
+        XCTAssertEqual(persistence.unreadableFile, .movedAway)
+        let notice = try XCTUnwrap(persistence.unreadableFileNotice)
+        XCTAssertTrue(notice.contains("moved away"), notice)
+        XCTAssertFalse(notice.contains("won't save"), notice)
     }
 
     /// An unreadable file whose copy was kept needs no guard: the first save
@@ -148,9 +272,13 @@ final class SettingsPersistenceTests: XCTestCase {
         let loaded = persistence.load()
         let copy = try XCTUnwrap(loaded.preservedCopy)
 
+        XCTAssertEqual(persistence.unreadableFile, .preserved(copy: copy))
         try persistence.save(loaded.settings)
         XCTAssertEqual(try Data(contentsOf: copy), unreadable)
         XCTAssertEqual(persistence.saved, loaded.settings)
+        XCTAssertEqual(persistence.unreadableFile, .preserved(copy: copy))
+        XCTAssertEqual(persistence.unreadableFileNotice,
+                       "Sable couldn't read its settings file and started with defaults. Your previous file was kept at \(copy.path).")
     }
 
     /// A settings file from a newer build, with a directory sitting where its
