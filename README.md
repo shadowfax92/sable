@@ -94,9 +94,12 @@ OpenCode is not selected and Sable says why.
 
 ### The model a rewrite uses
 
-Each mode uses the provider and model chosen in Settings unless the mode sets
-its own under **Provider & model**; Settings names the modes that do. For
-ChatGPT and OpenCode the model you chose is sent as stored: the model list
+Each mode uses the app default in Settings unless you give it an override
+under **Provider & model** in Modes. Settings lists each override
+with its provider and model. Click **Use app default** beside a mode to make
+it follow the default, including future changes.
+
+For ChatGPT and OpenCode the model you chose is sent as stored: the model list
 fills the menu and never blocks a rewrite, so a model the list omits is marked
 "not listed" and still sent. OpenRouter is the exception. Its list is its whole
 catalog, so Sable refuses a model that list omits before sending anything.

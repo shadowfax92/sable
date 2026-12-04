@@ -44,6 +44,7 @@ struct SettingsPane: View {
 
             ChatGPTSection()
             rewritingSection
+            modeOverridesSection
             shortcutsSection
 
             Section {
@@ -58,7 +59,7 @@ struct SettingsPane: View {
     // MARK: Rewriting
 
     private var rewritingSection: some View {
-        Section("Rewriting") {
+        Section("App defaults for rewrites") {
             Picker("Provider", selection: Binding(
                 get: { model.settings.generation.provider },
                 set: { provider in
@@ -87,17 +88,6 @@ struct SettingsPane: View {
                     .foregroundStyle(.secondary)
             }
 
-            // A mode can select a key-based provider the app-wide choice does
-            // not use. Its key still has to be entered somewhere.
-            ForEach(model.settings.keyProvidersUsedOnlyByModes, id: \.self) { provider in
-                APIKeyRow(provider: provider, title: "\(provider.displayName) API key")
-            }
-
-            if let notice = model.settings.modeOverrideNotice {
-                Text(notice)
-                    .foregroundStyle(.secondary)
-            }
-
             Picker(selection: $model.settings.resultHandling) {
                 ForEach(ResultHandling.allCases, id: \.self) { handling in
                     Text(handling.title).tag(handling)
@@ -107,6 +97,32 @@ struct SettingsPane: View {
                 Text(resultHandlingHint)
             }
             .pickerStyle(.radioGroup)
+        }
+    }
+
+    @ViewBuilder
+    private var modeOverridesSection: some View {
+        let overrides = model.settings.modes.compactMap(ModeOverrideRow.init)
+        if !overrides.isEmpty {
+            Section("Modes with their own provider and model") {
+                ForEach(overrides) { row in
+                    LabeledContent {
+                        Button("Use app default") {
+                            model.useAppDefault(forMode: row.id)
+                        }
+                        .accessibilityIdentifier("modeOverride-\(row.id.uuidString)")
+                    } label: {
+                        Text(row.name)
+                        Text(row.providerAndModel)
+                    }
+                }
+
+                // A mode can select a key-based provider the app-wide choice
+                // doesn't use. Its key is entered beside the affected modes.
+                ForEach(model.settings.keyProvidersUsedOnlyByModes, id: \.self) { provider in
+                    APIKeyRow(provider: provider, title: "\(provider.displayName) API key")
+                }
+            }
         }
     }
 

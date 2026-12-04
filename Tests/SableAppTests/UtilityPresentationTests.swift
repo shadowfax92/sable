@@ -126,17 +126,34 @@ final class UtilityPresentationTests: XCTestCase {
         XCTAssertEqual(mode.model, "sonnet")
     }
 
-    func testSettingsNamesTheModesThatIgnoreTheAppWideModel() {
-        func settings(overriding names: [String]) -> SableSettings {
-            var modes = [SableMode(name: "Inherits", instruction: "")]
-            modes += names.map { SableMode(name: $0, instruction: "", generation: GenerationSelection(provider: .chatGPT, model: "pinned")) }
-            return SableSettings(modes: modes, generation: GenerationSelection(provider: .chatGPT, model: "app-wide"))
+    func testSettingsListsExplicitOverridesEvenWhenTheyMatchTheAppDefault() {
+        let selection = GenerationSelection(provider: .chatGPT, model: "gpt-6-luna")
+        let sameAsDefault = SableMode(name: "Rewrite", instruction: "", generation: selection)
+        let otherPin = SableMode(name: "", instruction: "", generation: .init(provider: .openCode, model: "other-slug"))
+        let settings = SableSettings(
+            modes: [sameAsDefault, SableMode(name: "Inherits", instruction: ""), otherPin],
+            generation: selection
+        )
+        let rows = settings.modes.compactMap(ModeOverrideRow.init)
+        XCTAssertEqual(rows.map(\.id), [sameAsDefault.id, otherPin.id])
+        XCTAssertEqual(rows.map(\.name), ["Rewrite", "Untitled mode"])
+        XCTAssertEqual(rows.map(\.providerAndModel), ["ChatGPT · gpt-6-luna", "OpenCode · other-slug"])
+    }
+
+    func testOverrideRowsDescribeEachProvidersModelChoice() {
+        func detail(_ provider: GenerationProvider, model: String? = nil) -> String? {
+            let mode = SableMode(name: "Rewrite", instruction: "", runtimeID: .codex, model: "cli-slug",
+                                 generation: .init(provider: provider, model: model))
+            return ModeOverrideRow(mode)?.providerAndModel
         }
-        XCTAssertNil(settings(overriding: []).modeOverrideNotice)
-        XCTAssertEqual(settings(overriding: ["Fix Grammar"]).modeOverrideNotice,
-                       "Fix Grammar uses its own provider and model, set in Modes.")
-        XCTAssertEqual(settings(overriding: ["A", "B", "C", "D"]).modeOverrideNotice,
-                       "4 modes use their own provider and model, set in Modes.")
+        XCTAssertEqual(detail(.chatGPT), "ChatGPT · Automatic")
+        XCTAssertEqual(detail(.openCode), "OpenCode · No model selected")
+        XCTAssertEqual(detail(.openRouter), "OpenRouter · \(DirectGenerationModelCatalog.defaultOpenRouterModel)")
+        XCTAssertEqual(detail(.openRouter, model: "vendor/model"), "OpenRouter · vendor/model")
+        XCTAssertEqual(detail(.legacyCLI, model: "ignored-direct-slug"), "Codex CLI · cli-slug")
+
+        let cliDefault = SableMode(name: "Rewrite", instruction: "", generation: .init(provider: .legacyCLI))
+        XCTAssertEqual(ModeOverrideRow(cliDefault)?.providerAndModel, "Claude Code · Default (CLI config)")
     }
 
     func testChooseModelOnAModeOpensModesAndRequestsThatMode() {
