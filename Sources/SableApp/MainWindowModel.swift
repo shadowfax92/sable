@@ -242,6 +242,13 @@ final class MainWindowModel: ObservableObject {
         settingsSaveIssue = issue
     }
 
+    /// Resolve the row's ID against the current list. Modes can move or disappear
+    /// between rendering Settings and pressing the button.
+    func useAppDefault(forMode id: UUID) {
+        guard let index = settings.modes.firstIndex(where: { $0.id == id }) else { return }
+        ModeProviderChoice.inherit.apply(to: &settings.modes[index])
+    }
+
     func revealModel(ofMode id: UUID) {
         section = .modes
         modeModelReveal = id

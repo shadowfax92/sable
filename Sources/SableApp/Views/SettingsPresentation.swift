@@ -185,23 +185,43 @@ struct ModelMenuEntry: Equatable, Identifiable {
 
 // MARK: - Per-mode provider override
 
-extension SableSettings {
-    /// Says which modes ignore the app-wide provider and model, for the Settings
-    /// tab. Nil when every mode inherits. The app-wide model reads as "the model
-    /// Sable uses", and an override lives in another tab, so without this line a
-    /// mode can keep running a different model than the one on screen.
-    var modeOverrideNotice: String? {
-        let names = modes.filter { $0.generation != nil }.map { $0.name.isEmpty ? "Untitled mode" : $0.name }
-        switch names.count {
-        case 0: return nil
-        case 1: return "\(names[0]) uses its own provider and model, set in Modes."
-        case 2, 3: return "\(ListFormatter.localizedString(byJoining: names)) use their own provider and model, set in Modes."
-        default: return "\(names.count) modes use their own provider and model, set in Modes."
+/// Settings lists every explicit choice, including one that matches today's
+/// app default. Only clearing the override makes a mode follow future changes.
+struct ModeOverrideRow: Identifiable {
+    let id: UUID
+    let name: String
+    let providerAndModel: String
+
+    init?(_ mode: SableMode) {
+        guard let selection = mode.generation else { return nil }
+        id = mode.id
+        name = mode.name.isEmpty ? "Untitled mode" : mode.name
+
+        var provider = selection.provider.displayName
+        let model: String
+        let explicitModel = selection.model.flatMap { $0.isEmpty ? nil : $0 }
+        switch selection.provider {
+        case .chatGPT:
+            model = explicitModel ?? "Automatic"
+        case .openCode:
+            model = explicitModel ?? "No model selected"
+        case .openRouter:
+            let slug = selection.model ?? DirectGenerationModelCatalog.defaultOpenRouterModel
+            model = slug.isEmpty ? "No model selected" : slug
+        case .legacyCLI:
+            // The process invocation takes its harness and model from the
+            // mode itself. GenerationSelection.model belongs to direct providers.
+            provider = RuntimeDefinitions.definition(for: mode.runtimeID).displayName
+            let cliModel = mode.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            model = cliModel.isEmpty || cliModel.lowercased() == RuntimeDefinitions.defaultModel.id
+                ? RuntimeDefinitions.defaultModel.label : cliModel
         }
+        providerAndModel = "\(provider) · \(model)"
     }
 }
 
-/// The Modes tab's provider menu. `.inherit` stores `mode.generation = nil`.
+/// Provider edits from Settings and Modes share this rule. Inheritance is
+/// stored as `nil` so each rewrite resolves the current app default.
 enum ModeProviderChoice: Hashable {
     case inherit
     case provider(GenerationProvider)
