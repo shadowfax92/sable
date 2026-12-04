@@ -185,8 +185,9 @@ struct ModelMenuEntry: Equatable, Identifiable {
 
 // MARK: - Per-mode provider override
 
-/// Settings lists every explicit choice, including one that matches today's
-/// app default. Only clearing the override makes a mode follow future changes.
+/// One Settings row per mode with an explicit generation override. Settings shows
+/// the app default, but a rewrite in this mode uses its own provider and model.
+/// A pin that matches today's default still applies when the default changes.
 struct ModeOverrideRow: Identifiable {
     let id: UUID
     let name: String
